@@ -74,9 +74,9 @@ pub fn upscaling(
     };
 
     let Some(pipeline) = pipeline_cache.get_render_pipeline(upscaling_target.0) else {
-        // we need to do some work on the swapchain to avoid uninitialized-drawable
-        // artifacts (a pink/magenta screen) on Metal platforms
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        // The pipeline is still compiling. Run an empty pass (which applies the camera's
+        // clear color) so the frame still does work on the swapchain: an untouched
+        // drawable shows uninitialized artifacts, such as a pink/magenta screen on Metal.
         ctx.command_encoder().begin_render_pass(&pass_descriptor);
         return;
     };
