@@ -652,6 +652,7 @@ mod tests {
                 max_slab_size: 4096,
                 large_threshold: 512,
                 growth_factor: 1.5,
+                ..Default::default()
             },
             extra_buffer_usages: BufferUsages::empty(),
         }

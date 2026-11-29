@@ -174,6 +174,16 @@ pub struct SlabAllocatorSettings {
     ///
     /// The default value is 1.5.
     pub growth_factor: f64,
+
+    /// The most allocations one general slab tracks. A full slab sends new
+    /// allocations to another slab.
+    ///
+    /// The allocator reserves its bookkeeping for this many allocations up
+    /// front, about 36 bytes each, for every slab.
+    ///
+    /// The default value is 16384 (about 0.6 MiB a slab; `offset_allocator`'s
+    /// own default of 131072 cost about 4.5 MiB a slab).
+    pub max_allocations_per_slab: u32,
 }
 
 impl Default for SlabAllocatorSettings {
@@ -187,6 +197,7 @@ impl Default for SlabAllocatorSettings {
             large_threshold: 1024 * 1024 * 256,
             // 1.5× growth
             growth_factor: 1.5,
+            max_allocations_per_slab: 16 * 1024,
         }
     }
 }
@@ -1072,7 +1083,10 @@ where
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            allocator: Allocator::with_max_allocs(
+                max_slab_slot_capacity,
+                settings.max_allocations_per_slab,
+            ),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
@@ -1194,6 +1208,7 @@ mod tests {
             max_slab_size: 4096,
             large_threshold: 4096,
             growth_factor: 1.5,
+            ..Default::default()
         }
     }
 
