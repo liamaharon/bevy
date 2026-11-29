@@ -178,6 +178,10 @@ async fn find_adapter_by_name(
 
 /// Initializes the renderer by retrieving and preparing the GPU instance, device and queue
 /// for the specified backend.
+///
+/// # Panics
+///
+/// If no adapter is found. Use [`try_initialize_renderer`] to handle that case.
 pub async fn initialize_renderer(
     backends: Backends,
     primary_window: Option<RawHandleWrapperHolder>,
@@ -185,6 +189,26 @@ pub async fn initialize_renderer(
     #[cfg(feature = "raw_vulkan_init")]
     raw_vulkan_init_settings: raw_vulkan_init::RawVulkanInitSettings,
 ) -> RenderResources {
+    try_initialize_renderer(
+        backends,
+        primary_window,
+        options,
+        #[cfg(feature = "raw_vulkan_init")]
+        raw_vulkan_init_settings,
+    )
+    .await
+    .expect(GPU_NOT_FOUND_ERROR_MESSAGE)
+}
+
+/// Like [`initialize_renderer`], but returns `None` instead of panicking when
+/// no adapter is found (for example, a device without a usable Vulkan driver).
+pub async fn try_initialize_renderer(
+    backends: Backends,
+    primary_window: Option<RawHandleWrapperHolder>,
+    options: &WgpuSettings,
+    #[cfg(feature = "raw_vulkan_init")]
+    raw_vulkan_init_settings: raw_vulkan_init::RawVulkanInitSettings,
+) -> Option<RenderResources> {
     let instance_descriptor = wgpu::InstanceDescriptor {
         backends,
         flags: options.instance_flags,
@@ -283,7 +307,7 @@ pub async fn initialize_renderer(
             .ok();
     }
 
-    let adapter = selected_adapter.expect(GPU_NOT_FOUND_ERROR_MESSAGE);
+    let adapter = selected_adapter?;
     let adapter_info = adapter.get_info();
     info!("{:?}", adapter_info);
 
@@ -354,7 +378,7 @@ pub async fn initialize_renderer(
     debug!("Configured wgpu adapter Limits: {:#?}", device.limits());
     debug!("Configured wgpu adapter Features: {:#?}", device.features());
 
-    RenderResources(
+    Some(RenderResources(
         RenderDevice::from(device),
         RenderQueue(Arc::new(WgpuWrapper::new(queue))),
         RenderAdapterInfo(WgpuWrapper::new(adapter_info)),
@@ -362,5 +386,5 @@ pub async fn initialize_renderer(
         RenderInstance(Arc::new(WgpuWrapper::new(instance))),
         #[cfg(feature = "raw_vulkan_init")]
         additional_vulkan_features,
-    )
+    ))
 }
