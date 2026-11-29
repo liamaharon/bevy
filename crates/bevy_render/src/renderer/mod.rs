@@ -200,8 +200,9 @@ pub async fn initialize_renderer(
     .expect(GPU_NOT_FOUND_ERROR_MESSAGE)
 }
 
-/// Like [`initialize_renderer`], but returns `None` instead of panicking when
-/// no adapter is found (for example, a device without a usable Vulkan driver).
+/// Like [`initialize_renderer`], but returns `None` (after logging why) instead
+/// of panicking when the surface, adapter or device can't be created, for
+/// example on a device without a usable Vulkan driver.
 pub async fn try_initialize_renderer(
     backends: Backends,
     primary_window: Option<RawHandleWrapperHolder>,
@@ -248,18 +249,20 @@ pub async fn try_initialize_renderer(
             .0
             .lock()
             .expect("Couldn't get the window handle in time for renderer initialization");
-        if let Some(wrapper) = maybe_handle.as_ref() {
+        maybe_handle.as_ref().map(|wrapper| {
             // SAFETY: Plugins should be set up on the main thread.
             let handle = unsafe { wrapper.get_handle() };
-            Some(
-                instance
-                    .create_surface(handle)
-                    .expect("Failed to create wgpu surface"),
-            )
-        } else {
-            None
-        }
+            instance.create_surface(handle)
+        })
     });
+    // With no usable backend (no Vulkan driver, say) the surface can't be made.
+    let surface = match surface.transpose() {
+        Ok(surface) => surface,
+        Err(error) => {
+            warn!("Failed to create wgpu surface: {error}");
+            return None;
+        }
+    };
 
     let force_fallback_adapter = std::env::var("WGPU_FORCE_FALLBACK_ADAPTER")
         .map_or(options.force_fallback_adapter, |v| {
@@ -301,10 +304,13 @@ pub async fn try_initialize_renderer(
             "Searching for adapter with options: {:?}",
             request_adapter_options
         );
-        selected_adapter = instance
-            .request_adapter(&request_adapter_options)
-            .await
-            .ok();
+        selected_adapter = match instance.request_adapter(&request_adapter_options).await {
+            Ok(adapter) => Some(adapter),
+            Err(error) => {
+                warn!("No wgpu adapter: {error}");
+                None
+            }
+        };
     }
 
     let adapter = selected_adapter?;
@@ -363,17 +369,24 @@ pub async fn try_initialize_renderer(
     };
 
     #[cfg(not(feature = "raw_vulkan_init"))]
-    let (device, queue) = adapter.request_device(&device_descriptor).await.unwrap();
+    let device = adapter.request_device(&device_descriptor).await;
 
     #[cfg(feature = "raw_vulkan_init")]
-    let (device, queue) = raw_vulkan_init::create_raw_device(
+    let device = raw_vulkan_init::create_raw_device(
         &adapter,
         &device_descriptor,
         &raw_vulkan_init_settings,
         &mut additional_vulkan_features,
     )
-    .await
-    .unwrap();
+    .await;
+
+    let (device, queue) = match device {
+        Ok(device) => device,
+        Err(error) => {
+            warn!("Failed to create wgpu device: {error}");
+            return None;
+        }
+    };
 
     debug!("Configured wgpu adapter Limits: {:#?}", device.limits());
     debug!("Configured wgpu adapter Features: {:#?}", device.features());
