@@ -26,7 +26,7 @@ use crate::{
     event::Event,
     observer::Observers,
     query::DebugCheckedUnwrap,
-    storage::{ImmutableSparseSet, SparseArray, SparseSet, TableId, TableRow},
+    storage::{ImmutableSparseSet, SparseSet, TableId, TableRow},
 };
 use alloc::{boxed::Box, vec::Vec};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
@@ -202,11 +202,15 @@ impl BundleComponentStatus for SpawnBundleStatus {
 /// yet.
 ///
 /// [`World`]: crate::world::World
+///
+/// The caches are keyed by [`BundleId`] in hash maps rather than arrays indexed
+/// by it: an archetype only ever sees a few of the app's bundles, and an array
+/// sized to the largest bundle id costs every archetype memory for every bundle.
 #[derive(Default)]
 pub struct Edges {
-    insert_bundle: SparseArray<BundleId, ArchetypeAfterBundleInsert>,
-    remove_bundle: SparseArray<BundleId, Option<ArchetypeId>>,
-    take_bundle: SparseArray<BundleId, Option<ArchetypeId>>,
+    insert_bundle: HashMap<BundleId, ArchetypeAfterBundleInsert>,
+    remove_bundle: HashMap<BundleId, Option<ArchetypeId>>,
+    take_bundle: HashMap<BundleId, Option<ArchetypeId>>,
 }
 
 impl Edges {
@@ -228,7 +232,7 @@ impl Edges {
         &self,
         bundle_id: BundleId,
     ) -> Option<&ArchetypeAfterBundleInsert> {
-        self.insert_bundle.get(bundle_id)
+        self.insert_bundle.get(&bundle_id)
     }
 
     /// Caches the target archetype when inserting a bundle into the source archetype.
@@ -271,7 +275,7 @@ impl Edges {
         &self,
         bundle_id: BundleId,
     ) -> Option<Option<ArchetypeId>> {
-        self.remove_bundle.get(bundle_id).cloned()
+        self.remove_bundle.get(&bundle_id).cloned()
     }
 
     /// Caches the target archetype when removing a bundle from the source archetype.
@@ -300,7 +304,7 @@ impl Edges {
         &self,
         bundle_id: BundleId,
     ) -> Option<Option<ArchetypeId>> {
-        self.take_bundle.get(bundle_id).cloned()
+        self.take_bundle.get(&bundle_id).cloned()
     }
 
     /// Caches the target archetype when taking a bundle from the source archetype.
