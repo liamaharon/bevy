@@ -706,18 +706,17 @@ pub struct ViewTarget {
     pub compositing_space: Option<CompositingSpace>,
 }
 
-/// Renders a camera straight into its render target, rather than into an
-/// intermediate main texture that the upscaling pass then copies to the target:
+/// Renders a camera straight into its target image, rather than into an
+/// intermediate main texture that the upscaling pass then copies to the image:
 /// one full-screen pass less a frame. It applies while the copy would change
-/// nothing (no MSAA, the target's own format and size, linear compositing),
-/// and is undone by any post-process write, after which the copy runs again.
-/// Only add it to cameras whose passes never sample their main texture: the
-/// target (a swapchain image, say) may not be bindable.
+/// nothing (no MSAA, the image's own format and size, linear compositing), and
+/// is undone by any post-process write, after which the copy runs again. Only
+/// add it to a camera that is alone in drawing to its image and whose passes
+/// never sample their main texture.
 ///
-/// Best suited to cameras rendering into an image. A window's camera drawing
-/// straight into the swapchain image has to wait for that image before its
-/// first pass rather than only before the copy, which can cost more than the
-/// copy saves (a PowerVR GE8320 ran slower).
+/// Window targets keep the copy: drawing straight into the swapchain image
+/// makes the first pass wait for that image rather than only the copy, which
+/// can cost more than the copy saves (a PowerVR GE8320 ran slower).
 #[derive(Component, ExtractComponent, Clone, Copy, Default, Debug)]
 pub struct DirectOutput;
 
@@ -1226,7 +1225,6 @@ pub fn prepare_view_targets(
         Has<DirectOutput>,
     )>,
     view_target_attachments: Res<ViewTargetAttachments>,
-    windows: Res<ExtractedWindows>,
     images: Res<RenderAssets<GpuImage>>,
     mut main_texture_atomics: Local<HashMap<MainTextureKey, Weak<AtomicUsize>>>,
 ) {
@@ -1268,53 +1266,6 @@ pub fn prepare_view_targets(
                 Some(CompositingSpace::Srgb) => Srgba::from(color).into(),
                 Some(CompositingSpace::Linear) | None => LinearRgba::from(color).into(),
             });
-
-        // Straight into the target: the main texture is the target itself, so
-        // the upscaling pass has nothing to copy (it skips). Only the second
-        // texture, which a post-process would write to, is allocated.
-        let direct = out_attachment.filter(|_| direct_output).and_then(|out| {
-            direct_output_texture(
-                camera,
-                out,
-                main_texture_format,
-                *msaa,
-                target_size,
-                &windows,
-                &images,
-            )
-        });
-        if let Some(direct) = direct {
-            let b = texture_cache.get(
-                &render_device,
-                TextureDescriptor {
-                    label: Some("main_texture_b"),
-                    size: target_size.to_extents(),
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: main_texture_format,
-                    usage: texture_usage.0,
-                    view_formats: match main_texture_format {
-                        TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
-                        TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
-                        _ => &[],
-                    },
-                },
-            );
-            let main_textures = MainTargetTextures {
-                a: ColorAttachment::new(direct, None, None, converted_clear_color),
-                b: ColorAttachment::new(b, None, None, converted_clear_color),
-                main_texture: Arc::new(AtomicUsize::new(0)),
-            };
-            commands.entity(entity).insert(ViewTarget {
-                main_texture: main_textures.main_texture.clone(),
-                main_textures,
-                main_texture_format,
-                out_texture: out_attachment.cloned(),
-                compositing_space: camera.compositing_space,
-            });
-            continue;
-        }
 
         let key: MainTextureKey = (
             camera.target.clone(),
@@ -1385,8 +1336,23 @@ pub fn prepare_view_targets(
             (a, b, sampled, main_texture)
         });
 
+        // Straight into the target: the main texture is the target itself, so
+        // the upscaling pass has nothing to copy (it skips).
+        let a = out_attachment
+            .filter(|_| direct_output)
+            .and_then(|out| {
+                direct_output_texture(
+                    camera,
+                    out,
+                    main_texture_format,
+                    *msaa,
+                    target_size,
+                    &images,
+                )
+            })
+            .unwrap_or_else(|| a.clone());
         let main_textures = MainTargetTextures {
-            a: ColorAttachment::new(a.clone(), sampled.clone(), None, converted_clear_color),
+            a: ColorAttachment::new(a, sampled.clone(), None, converted_clear_color),
             b: ColorAttachment::new(b.clone(), sampled.clone(), None, converted_clear_color),
             main_texture: main_texture.clone(),
         };
@@ -1401,40 +1367,31 @@ pub fn prepare_view_targets(
     }
 }
 
-/// The texture of `camera`'s target as its main texture (see [`DirectOutput`]),
-/// when drawing into the target is what the upscaling copy would produce.
+/// The texture of `camera`'s target image as its main texture (see
+/// [`DirectOutput`]), when drawing into it is what the upscaling copy would
+/// produce.
 fn direct_output_texture(
     camera: &ExtractedCamera,
     out: &OutputColorAttachment,
     main_texture_format: TextureFormat,
     msaa: Msaa,
     target_size: UVec2,
-    windows: &ExtractedWindows,
     images: &RenderAssets<GpuImage>,
 ) -> Option<CachedTexture> {
-    if msaa.samples() != 1
-        || out.view_format != main_texture_format
-        || !matches!(
+    let NormalizedRenderTarget::Image(image) = camera.target.as_ref()? else {
+        return None;
+    };
+    let texture = images.get(&image.handle)?.texture.clone();
+    (msaa.samples() == 1
+        && out.view_format == main_texture_format
+        && matches!(
             camera.compositing_space,
             None | Some(CompositingSpace::Linear)
         )
-    {
-        return None;
-    }
-    let texture = match camera.target.as_ref()? {
-        NormalizedRenderTarget::Window(window) => Texture::from(
-            windows
-                .get(&window.entity())?
-                .swap_chain_texture
-                .as_ref()?
-                .texture()
-                .clone(),
-        ),
-        NormalizedRenderTarget::Image(image) => images.get(&image.handle)?.texture.clone(),
-        _ => return None,
-    };
-    (texture.width() == target_size.x && texture.height() == target_size.y).then(|| CachedTexture {
-        texture,
-        default_view: out.view.clone(),
-    })
+        && texture.width() == target_size.x
+        && texture.height() == target_size.y)
+        .then(|| CachedTexture {
+            texture,
+            default_view: out.view.clone(),
+        })
 }
