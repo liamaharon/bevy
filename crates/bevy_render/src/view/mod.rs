@@ -30,7 +30,7 @@ use bevy_color::{LinearRgba, Oklaba, Srgba};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{prelude::*, VariantDefaults};
 use bevy_image::ToExtents;
-use bevy_math::{mat3, vec2, vec3, Mat3, Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
+use bevy_math::{mat3, vec2, vec3, Mat3, Mat4, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render_macros::ExtractComponent;
@@ -708,11 +708,13 @@ pub struct ViewTarget {
 
 /// Renders a camera straight into its target image, rather than into an
 /// intermediate main texture that the upscaling pass then copies to the image:
-/// one full-screen pass less a frame. It applies while the copy would change
-/// nothing (no MSAA, the image's own format and size, linear compositing), and
-/// is undone by any post-process write, after which the copy runs again. Only
-/// add it to a camera that is alone in drawing to its image and whose passes
-/// never sample their main texture.
+/// one full-screen pass less a frame. It applies only where the copy would
+/// change nothing: the image's own whole-texture view, size and format, usages
+/// covering [`CameraMainTextureUsages`], no MSAA, a main clear colour, no
+/// viewport, linear compositing, and output written without blending.
+/// Otherwise the copy runs. A post-process write can also leave the copy
+/// running. Only add it to a camera that is alone in drawing to its image, and
+/// whose passes sample neither their main texture nor the image.
 ///
 /// Window targets keep the copy: drawing straight into the swapchain image
 /// makes the first pass wait for that image rather than only the copy, which
@@ -1336,21 +1338,41 @@ pub fn prepare_view_targets(
             (a, b, sampled, main_texture)
         });
 
-        // Straight into the target: the main texture is the target itself, so
-        // the upscaling pass has nothing to copy (it skips).
-        let a = out_attachment
-            .filter(|_| direct_output)
-            .and_then(|out| {
-                direct_output_texture(
-                    camera,
-                    out,
-                    main_texture_format,
-                    *msaa,
-                    target_size,
-                    &images,
-                )
-            })
-            .unwrap_or_else(|| a.clone());
+        // Straight into the target image (see `DirectOutput`): the main
+        // texture is the image itself, so the upscaling pass has nothing to copy
+        // (it skips). Only where that copy would have changed nothing.
+        let direct = match (&camera.target, out_attachment) {
+            (Some(NormalizedRenderTarget::Image(image)), Some(out)) if direct_output => images
+                .get(&image.handle)
+                .filter(|gpu| {
+                    gpu.texture_view.id() == out.view.id()
+                        && gpu.texture_view_descriptor.is_none()
+                        && gpu.texture.width() == target_size.x
+                        && gpu.texture.height() == target_size.y
+                        && gpu.texture.usage().contains(texture_usage.0)
+                        && out.view_format == main_texture_format
+                        && msaa.samples() == 1
+                        && converted_clear_color.is_some()
+                        && camera.viewport.is_none()
+                        && matches!(
+                            camera.output_mode,
+                            bevy_camera::CameraOutputMode::Write {
+                                blend_state: None,
+                                ..
+                            }
+                        )
+                        && matches!(
+                            camera.compositing_space,
+                            None | Some(CompositingSpace::Linear)
+                        )
+                })
+                .map(|gpu| CachedTexture {
+                    texture: gpu.texture.clone(),
+                    default_view: out.view.clone(),
+                }),
+            _ => None,
+        };
+        let a = direct.unwrap_or_else(|| a.clone());
         let main_textures = MainTargetTextures {
             a: ColorAttachment::new(a, sampled.clone(), None, converted_clear_color),
             b: ColorAttachment::new(b.clone(), sampled.clone(), None, converted_clear_color),
@@ -1365,33 +1387,4 @@ pub fn prepare_view_targets(
             compositing_space: camera.compositing_space,
         });
     }
-}
-
-/// The texture of `camera`'s target image as its main texture (see
-/// [`DirectOutput`]), when drawing into it is what the upscaling copy would
-/// produce.
-fn direct_output_texture(
-    camera: &ExtractedCamera,
-    out: &OutputColorAttachment,
-    main_texture_format: TextureFormat,
-    msaa: Msaa,
-    target_size: UVec2,
-    images: &RenderAssets<GpuImage>,
-) -> Option<CachedTexture> {
-    let NormalizedRenderTarget::Image(image) = camera.target.as_ref()? else {
-        return None;
-    };
-    let texture = images.get(&image.handle)?.texture.clone();
-    (msaa.samples() == 1
-        && out.view_format == main_texture_format
-        && matches!(
-            camera.compositing_space,
-            None | Some(CompositingSpace::Linear)
-        )
-        && texture.width() == target_size.x
-        && texture.height() == target_size.y)
-        .then(|| CachedTexture {
-            texture,
-            default_view: out.view.clone(),
-        })
 }
