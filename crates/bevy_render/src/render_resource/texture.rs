@@ -77,6 +77,11 @@ impl SurfaceTexture {
     pub fn present(self) {
         self.value.into_inner().present();
     }
+
+    /// The texture this frame presents.
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.value.texture
+    }
 }
 
 impl TextureView {
