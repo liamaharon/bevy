@@ -1,4 +1,3 @@
-mod main_opaque_pass_2d_node;
 mod main_transparent_pass_2d_node;
 
 use core::ops::Range;
@@ -15,7 +14,6 @@ use bevy_render::{
     view::{ExtractedView, RetainedViewEntity},
 };
 use indexmap::IndexMap;
-pub use main_opaque_pass_2d_node::*;
 pub use main_transparent_pass_2d_node::*;
 
 use crate::schedule::Core2d;
@@ -82,9 +80,7 @@ impl Plugin for Core2dPlugin {
             .add_systems(
                 Core2d,
                 (
-                    (main_opaque_pass_2d, main_transparent_pass_2d)
-                        .chain()
-                        .in_set(Core2dSystems::MainPass),
+                    main_transparent_pass_2d.in_set(Core2dSystems::MainPass),
                     tonemapping.in_set(Core2dSystems::PostProcess),
                     upscaling.after(Core2dSystems::PostProcess),
                 ),

@@ -1,4 +1,4 @@
-use crate::core_2d::Transparent2d;
+use crate::core_2d::{AlphaMask2d, Opaque2d, Transparent2d};
 use bevy_ecs::prelude::*;
 use bevy_log::error;
 #[cfg(feature = "trace")]
@@ -6,12 +6,17 @@ use bevy_log::info_span;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_phase::ViewSortedRenderPhases,
+    render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
     render_resource::{RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthTexture, ViewTarget},
 };
 
+/// The 2D main pass: the opaque, alpha-mask and transparent phases in one
+/// render pass. Upstream draws opaque and alpha-mask in a pass of their own
+/// and keeps depth after each; on tiled GPUs every pass boundary writes the
+/// whole colour and depth targets out and reads them back. Depth is used
+/// only within this pass, so it is not kept.
 pub fn main_transparent_pass_2d(
     world: &World,
     view: ViewQuery<(
@@ -21,6 +26,8 @@ pub fn main_transparent_pass_2d(
         &ViewDepthTexture,
     )>,
     transparent_phases: Res<ViewSortedRenderPhases<Transparent2d>>,
+    opaque_phases: Res<ViewBinnedRenderPhases<Opaque2d>>,
+    alpha_mask_phases: Res<ViewBinnedRenderPhases<AlphaMask2d>>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
@@ -38,13 +45,7 @@ pub fn main_transparent_pass_2d(
     let diagnostics = diagnostics.as_deref();
 
     let color_attachments = [Some(target.get_color_attachment())];
-    // NOTE: For the transparent pass we load the depth buffer. There should be no
-    // need to write to it, but store is set to `true` as a workaround for issue #3776,
-    // https://github.com/bevyengine/bevy/issues/3776
-    // so that wgpu does not clear the depth buffer.
-    // As the opaque and alpha mask passes run first, opaque meshes can occlude
-    // transparent ones.
-    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Discard));
 
     {
         let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -59,6 +60,19 @@ pub fn main_transparent_pass_2d(
 
         if let Some(viewport) = camera.viewport.as_ref() {
             render_pass.set_camera_viewport(viewport);
+        }
+
+        if let Some(phase) = opaque_phases.get(&extracted_view.retained_view_entity)
+            && !phase.is_empty()
+            && let Err(err) = phase.render(&mut render_pass, world, view_entity)
+        {
+            error!("Error encountered while rendering the 2d opaque phase {err:?}");
+        }
+        if let Some(phase) = alpha_mask_phases.get(&extracted_view.retained_view_entity)
+            && !phase.is_empty()
+            && let Err(err) = phase.render(&mut render_pass, world, view_entity)
+        {
+            error!("Error encountered while rendering the 2d alpha mask phase {err:?}");
         }
 
         if !transparent_phase.items.is_empty() {
