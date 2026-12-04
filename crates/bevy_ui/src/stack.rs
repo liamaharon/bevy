@@ -65,18 +65,16 @@ pub fn ui_stack_system(
     ui_children: UiChildren,
     zindex_query: Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
     mut update_query: Query<&mut ComputedStackIndex>,
+    // `Node` requires `ZIndex`, so a new node is a changed `ZIndex`; and a
+    // node only changes place in the stack when a UI parent's children
+    // change, which a new `ChildOf` does too. So `Added<Node>` and
+    // `Changed<ChildOf>` add nothing here: each filter is one more column of
+    // change ticks read on every node table, every frame.
     stack_inputs_changed: Query<
         (),
         (
             With<ComputedStackIndex>,
-            Or<(
-                // A node's stack index arrives with it.
-                Added<crate::Node>,
-                Changed<ZIndex>,
-                Changed<GlobalZIndex>,
-                Changed<Children>,
-                Changed<ChildOf>,
-            )>,
+            Or<(Changed<ZIndex>, Changed<GlobalZIndex>, Changed<Children>)>,
         ),
     >,
     mut removed: (
@@ -441,5 +439,67 @@ mod tests {
         world.entity_mut(b).insert(ZIndex(-1));
         schedule.run(&mut world);
         assert_eq!(world.resource::<UiStack>().uinodes, vec![root, b, a]);
+    }
+
+    /// The stack rebuilds for each hierarchy change (through a changed
+    /// `ZIndex` or `Children`) and skips a parent change outside the UI.
+    #[test]
+    fn hierarchy_changes_reach_the_stack() {
+        let mut world = World::default();
+        world.init_resource::<UiStack>();
+        let a = world.spawn(node_without_zindex("a")).id();
+        let b = world.spawn(node_without_zindex("b")).id();
+        let root = world
+            .spawn(node_without_zindex("root"))
+            .add_children(&[a, b])
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(ui_stack_system);
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<UiStack>().uinodes, vec![root, a, b]);
+
+        // Adds a sentinel entry only a rebuild drops, runs a frame and reports
+        // whether it rebuilt.
+        let mut rebuilt = |world: &mut World| {
+            world
+                .resource_mut::<UiStack>()
+                .uinodes
+                .push(bevy_ecs::entity::Entity::PLACEHOLDER);
+            schedule.run(world);
+            let uinodes = &mut world.resource_mut::<UiStack>().uinodes;
+            let kept = uinodes.last() == Some(&bevy_ecs::entity::Entity::PLACEHOLDER);
+            if kept {
+                uinodes.pop();
+            }
+            !kept
+        };
+        assert!(!rebuilt(&mut world), "clean frame");
+
+        // Reparented: b under a.
+        world.entity_mut(a).add_children(&[b]);
+        assert!(rebuilt(&mut world), "reparented");
+        assert_eq!(world.resource::<UiStack>().uinodes, vec![root, a, b]);
+        assert!(!rebuilt(&mut world), "clean after reparent");
+        // Back under root, then reordered in place: no `ChildOf` event, the
+        // `Children` scan sees it.
+        world.entity_mut(root).add_children(&[b]);
+        assert!(rebuilt(&mut world), "reparented back");
+        world.entity_mut(root).insert_children(0, &[b]);
+        assert!(rebuilt(&mut world), "reordered in place");
+        assert_eq!(world.resource::<UiStack>().uinodes, vec![root, b, a]);
+        // A new child.
+        let c = world.spawn(node_without_zindex("c")).id();
+        world.entity_mut(root).add_children(&[c]);
+        assert!(rebuilt(&mut world), "spawned");
+        assert_eq!(world.resource::<UiStack>().uinodes, vec![root, b, a, c]);
+        // A new root: no parent's children change, only the node arrives.
+        let d = world.spawn(node_without_zindex("d")).id();
+        assert!(rebuilt(&mut world), "a new root");
+        assert!(world.resource::<UiStack>().uinodes.contains(&d));
+        // A parent change outside the UI is no stack input.
+        let parent = world.spawn_empty().id();
+        let piece = world.spawn_empty().id();
+        world.entity_mut(parent).add_children(&[piece]);
+        assert!(!rebuilt(&mut world), "a non-UI reparent");
     }
 }

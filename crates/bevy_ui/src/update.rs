@@ -46,11 +46,13 @@ pub fn update_clipping_system(
         (),
         (
             With<Node>,
+            // A node only changes clipping parent when a UI parent's
+            // children change, so `Changed<Children>` covers a new `ChildOf`
+            // without a second column of ticks read on every node table.
             Or<(
                 Changed<Node>,
                 Changed<ComputedNode>,
                 Changed<Children>,
-                Changed<ChildOf>,
                 Added<OverrideClip>,
             )>,
         ),

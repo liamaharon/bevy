@@ -72,9 +72,10 @@ pub enum LayoutError {
 }
 
 /// Nodes whose geometry inputs outside the layout tree changed: their
-/// scroll position, outline or rounding, or their place in the hierarchy.
-/// (A changed transform only moves the node and its descendants; see
-/// [`detect_ui_geometry_inputs`].)
+/// scroll position, outline or rounding. (Their place in the hierarchy
+/// arrives as a UI parent's changed children, which
+/// [`detect_ui_geometry_inputs`] collects anyway; a changed transform only
+/// moves the node and its descendants.)
 pub type UiGeometryInputsChanged<'w, 's> = Query<
     'w,
     's,
@@ -86,8 +87,6 @@ pub type UiGeometryInputsChanged<'w, 's> = Query<
             Changed<Outline>,
             Changed<LayoutConfig>,
             Changed<IgnoreScroll>,
-            Changed<Children>,
-            Changed<ChildOf>,
         )>,
     ),
 >;
@@ -118,10 +117,17 @@ pub fn detect_ui_geometry_inputs(
         .chain(removed_outlines.read())
         .filter(|entity| nodes.contains(*entity))
         .count();
-    if removed > 0 || !geometry_inputs_changed.is_empty() {
+    // A node only changes place in the hierarchy when a UI parent's children
+    // change (a new `ChildOf` changes them too), so the children scan stands
+    // in for scanning every node's `Children` and `ChildOf` ticks again.
+    let children_before = ui_surface.children_changed.len();
+    ui_surface.children_changed.extend(children_changed.iter());
+    if removed > 0
+        || ui_surface.children_changed.len() > children_before
+        || !geometry_inputs_changed.is_empty()
+    {
         ui_surface.geometry_inputs_changed = true;
     }
-    ui_surface.children_changed.extend(children_changed.iter());
     ui_surface
         .transforms_changed
         .extend(transforms_changed.iter());
