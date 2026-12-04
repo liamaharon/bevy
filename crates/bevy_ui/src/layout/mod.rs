@@ -72,8 +72,9 @@ pub enum LayoutError {
 }
 
 /// Nodes whose geometry inputs outside the layout tree changed: their
-/// transform, scroll position, outline or rounding, or their place in the
-/// hierarchy.
+/// scroll position, outline or rounding, or their place in the hierarchy.
+/// (A changed transform only moves the node and its descendants; see
+/// [`detect_ui_geometry_inputs`].)
 pub type UiGeometryInputsChanged<'w, 's> = Query<
     'w,
     's,
@@ -81,7 +82,6 @@ pub type UiGeometryInputsChanged<'w, 's> = Query<
     (
         With<Node>,
         Or<(
-            Changed<UiTransform>,
             Changed<ScrollPosition>,
             Changed<Outline>,
             Changed<LayoutConfig>,
@@ -99,6 +99,7 @@ pub fn detect_ui_geometry_inputs(
     mut ui_surface: ResMut<UiSurface>,
     geometry_inputs_changed: UiGeometryInputsChanged,
     children_changed: Query<Entity, (With<Node>, Changed<Children>)>,
+    transforms_changed: Query<Entity, (With<Node>, Changed<UiTransform>)>,
     mut removed_child_ofs: RemovedComponents<ChildOf>,
     mut removed_scroll_positions: RemovedComponents<ScrollPosition>,
     mut removed_ignore_scrolls: RemovedComponents<IgnoreScroll>,
@@ -121,6 +122,9 @@ pub fn detect_ui_geometry_inputs(
         ui_surface.geometry_inputs_changed = true;
     }
     ui_surface.children_changed.extend(children_changed.iter());
+    ui_surface
+        .transforms_changed
+        .extend(transforms_changed.iter());
 }
 
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
@@ -160,6 +164,7 @@ pub fn ui_layout_system(
 ) {
     let mut layout_inputs_changed = core::mem::take(&mut ui_surface.geometry_inputs_changed);
     let detected_children_changed = core::mem::take(&mut ui_surface.children_changed);
+    let transforms_changed = core::mem::take(&mut ui_surface.transforms_changed);
 
     // Sync Node and ContentSize to Taffy for all nodes
     node_query
@@ -220,6 +225,21 @@ pub fn ui_layout_system(
             .filter(|entity| !node_query.contains(*entity))
             .inspect(|_| layout_inputs_changed = true),
     );
+
+    // Only transforms changed (an animated one, say): move those nodes and
+    // what they hold from the last layout, unless one is new to it.
+    if !layout_inputs_changed
+        && !transforms_changed.is_empty()
+        && !move_transformed_nodes(
+            &ui_surface,
+            &transforms_changed,
+            &ui_children,
+            &node_query,
+            &mut node_update_query,
+        )
+    {
+        layout_inputs_changed = true;
+    }
 
     if !layout_inputs_changed {
         return;
@@ -342,8 +362,9 @@ pub fn ui_layout_system(
                 .unwrap_or(parent_scroll_position);
 
             // The position of the center of the node relative to its top-left corner.
-            let local_center =
+            let local_center: Vec2 =
                 layout_location - effective_parent_scroll + 0.5 * (layout_size - parent_size);
+            ui_surface.local_centers.insert(entity, local_center);
 
             // only trigger change detection when the new values are different
             if node.size != layout_size
@@ -462,6 +483,101 @@ pub fn ui_layout_system(
     }
 }
 
+/// Moves the nodes whose transforms changed, and their descendants, from
+/// their centers in the last layout: what the layout's geometry pass would
+/// write for them when nothing else changed. False, having moved nothing,
+/// if one of them is new to the layout.
+fn move_transformed_nodes(
+    ui_surface: &UiSurface,
+    changed: &EntityHashSet,
+    ui_children: &UiChildren,
+    targets: &Query<(
+        Entity,
+        Ref<Node>,
+        &mut ContentSize,
+        Ref<ComputedUiRenderTargetInfo>,
+    )>,
+    nodes: &mut Query<(
+        &mut ComputedNode,
+        &UiTransform,
+        &mut UiGlobalTransform,
+        &Node,
+        Option<&LayoutConfig>,
+        Option<&Outline>,
+        Option<&ScrollPosition>,
+        Option<&IgnoreScroll>,
+    )>,
+) -> bool {
+    if changed
+        .iter()
+        .any(|entity| !ui_surface.local_centers.contains_key(entity))
+    {
+        return false;
+    }
+    fn move_subtree(
+        entity: Entity,
+        parent_transform: Affine2,
+        ui_surface: &UiSurface,
+        ui_children: &UiChildren,
+        targets: &Query<(
+            Entity,
+            Ref<Node>,
+            &mut ContentSize,
+            Ref<ComputedUiRenderTargetInfo>,
+        )>,
+        nodes: &mut Query<(
+            &mut ComputedNode,
+            &UiTransform,
+            &mut UiGlobalTransform,
+            &Node,
+            Option<&LayoutConfig>,
+            Option<&Outline>,
+            Option<&ScrollPosition>,
+            Option<&IgnoreScroll>,
+        )>,
+    ) {
+        let Some(&local_center) = ui_surface.local_centers.get(&entity) else {
+            return;
+        };
+        let Ok((_, _, _, target)) = targets.get(entity) else {
+            return;
+        };
+        let Ok((node, transform, mut global_transform, ..)) = nodes.get_mut(entity) else {
+            return;
+        };
+        let mut local_transform = transform.compute_affine(
+            target.scale_factor,
+            node.size,
+            target.physical_size().as_vec2(),
+        );
+        local_transform.translation += local_center;
+        let moved = parent_transform * local_transform;
+        if moved != **global_transform {
+            *global_transform = moved.into();
+        }
+        for child in ui_children.iter_ui_children(entity) {
+            move_subtree(child, moved, ui_surface, ui_children, targets, nodes);
+        }
+    }
+    for &entity in changed {
+        let parent_transform = ui_children
+            .get_parent(entity)
+            .and_then(|parent| nodes.get(parent).ok())
+            .map_or(Affine2::IDENTITY, |(_, _, global_transform, ..)| {
+                global_transform.affine()
+            });
+        move_subtree(
+            entity,
+            parent_transform,
+            ui_surface,
+            ui_children,
+            targets,
+            nodes,
+        );
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -475,7 +591,7 @@ mod tests {
     use bevy_app::{App, HierarchyPropagatePlugin, PostUpdate, PropagateSet, TaskPoolPlugin};
     use bevy_camera::{Camera, Camera2d, ComputedCameraValues, RenderTargetInfo, Viewport};
     use bevy_ecs::{prelude::*, system::RunSystemOnce};
-    use bevy_math::{Rect, UVec2, Vec2};
+    use bevy_math::{Rect, Rot2, UVec2, Vec2};
     use bevy_platform::collections::HashMap;
     use bevy_transform::systems::mark_dirty_trees;
     use bevy_transform::systems::{propagate_parent_transforms, sync_simple_transforms};
@@ -585,6 +701,73 @@ mod tests {
             .translation = Val2::px(20., 0.);
         app.update();
         assert_eq!(global_translation(&app, node), settled + Vec2::new(20., 0.));
+    }
+
+    /// A frame on which only a transform changed moves that node and its
+    /// descendants exactly where a full layout puts them.
+    #[test]
+    fn a_transform_only_frame_matches_a_full_layout() {
+        let mut app = setup_ui_test_app();
+        let world = app.world_mut();
+        let grandchild = world
+            .spawn((
+                Node {
+                    width: Val::Px(4.),
+                    height: Val::Px(4.),
+                    margin: UiRect::left(Val::Px(3.)),
+                    ..default()
+                },
+                UiTransform::from_rotation(Rot2::degrees(30.)),
+            ))
+            .id();
+        let child = world
+            .spawn(Node {
+                width: Val::Px(40.),
+                height: Val::Px(20.),
+                padding: UiRect::all(Val::Px(5.)),
+                ..default()
+            })
+            .add_child(grandchild)
+            .id();
+        let root = world
+            .spawn(Node {
+                width: Val::Px(200.),
+                height: Val::Px(80.),
+                padding: UiRect::left(Val::Px(7.)),
+                ..default()
+            })
+            .add_child(child)
+            .id();
+        app.update();
+        app.update();
+
+        let moved = UiTransform {
+            translation: Val2::px(11., -3.),
+            scale: Vec2::new(1.5, 0.5),
+            rotation: Rot2::degrees(15.),
+        };
+        *app.world_mut().get_mut::<UiTransform>(child).unwrap() = moved;
+        app.update();
+        let globals = |app: &App| {
+            [root, child, grandchild].map(|entity| {
+                app.world()
+                    .get::<UiGlobalTransform>(entity)
+                    .unwrap()
+                    .affine()
+            })
+        };
+        let partial = globals(&app);
+
+        // The same transform, laid out in full.
+        app.world_mut()
+            .resource_mut::<UiSurface>()
+            .geometry_inputs_changed = true;
+        app.update();
+        let full = globals(&app);
+        for (partial, full) in partial.iter().zip(full) {
+            assert!(partial.abs_diff_eq(full, 1e-4), "{partial:?} != {full:?}");
+        }
+        assert_ne!(partial[1], partial[0], "moved");
     }
 
     /// Removing a scroll position (a geometry input outside the layout tree)
