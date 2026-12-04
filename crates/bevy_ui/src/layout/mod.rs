@@ -188,7 +188,9 @@ pub fn ui_layout_system(
     #[cfg(not(feature = "ghost_nodes"))]
     {
         for entity in removed_children.read() {
-            layout_inputs_changed = true;
+            // Only a node the layout holds: any other entity's children (a
+            // map piece's, say) are no layout input.
+            layout_inputs_changed |= ui_surface.entity_to_taffy.contains_key(&entity);
             ui_surface.try_remove_children(entity);
         }
     }
@@ -208,7 +210,9 @@ pub fn ui_layout_system(
         }
 
         for entity in removed_children.read() {
-            layout_inputs_changed = true;
+            // Only a node the layout holds: any other entity's children (a
+            // map piece's, say) are no layout input.
+            layout_inputs_changed |= ui_surface.entity_to_taffy.contains_key(&entity);
             ui_surface.try_remove_children(entity);
             if ghost_node_query.contains(entity)
                 && let Some(parent) = ui_children.get_parent(entity)
@@ -836,6 +840,29 @@ mod tests {
         app.world_mut().despawn(child);
         app.update();
         assert!(!app.world().resource::<Detected>().0, "despawned outside");
+
+        // Nor does layout itself run: a node's size, put wrong, stays so.
+        let node = app
+            .world_mut()
+            .query_filtered::<Entity, With<Node>>()
+            .single(app.world())
+            .unwrap();
+        let other = app.world_mut().spawn_empty().id();
+        let other_child = app.world_mut().spawn(ChildOf(other)).id();
+        app.update();
+        app.update();
+        app.world_mut()
+            .get_mut::<ComputedNode>(node)
+            .unwrap()
+            .bypass_change_detection()
+            .size = Vec2::splat(-1.);
+        app.world_mut().despawn(other_child);
+        app.update();
+        assert_eq!(
+            app.world().get::<ComputedNode>(node).unwrap().size,
+            Vec2::splat(-1.),
+            "layout skipped"
+        );
     }
 
     /// Children reordered after the change detection ran but before layout,
