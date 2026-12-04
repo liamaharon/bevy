@@ -96,8 +96,12 @@ impl Plugin for FpsOverlayPlugin {
                     (toggle_display, customize_overlay)
                         .run_if(resource_changed::<FpsOverlayConfig>)
                         .in_set(FpsOverlaySystems::Customize),
+                    // Only while shown: rewriting the hidden text measures
+                    // it and lays the whole UI out again, ten times a
+                    // second.
                     update_text
                         .run_if(on_timer(self.config.refresh_interval))
+                        .run_if(|config: Res<FpsOverlayConfig>| config.enabled)
                         .in_set(FpsOverlaySystems::UpdateText),
                 ),
             );
