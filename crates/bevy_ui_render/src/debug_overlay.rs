@@ -169,9 +169,14 @@ impl From<UiDebugOptions> for GlobalUiDebugOptions {
     }
 }
 
+/// Extracts the outlines of every UI node the overlay is enabled for.
+///
+/// Returns before walking the nodes while the overlay is off globally and no
+/// node's own [`UiDebugOptions`] turns it on: nothing would be drawn.
 pub fn extract_debug_overlay(
     mut commands: Commands,
     debug_options: Extract<Res<GlobalUiDebugOptions>>,
+    node_debug_options: Extract<Query<&UiDebugOptions>>,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     uinode_query: Extract<
         Query<(
@@ -188,6 +193,10 @@ pub fn extract_debug_overlay(
     ui_stack: Extract<Res<UiStack>>,
     camera_map: Extract<UiCameraMap>,
 ) {
+    if !debug_options.enabled && !node_debug_options.iter().any(|options| options.enabled) {
+        return;
+    }
+
     let mut camera_mapper = camera_map.get_mapper();
 
     for (entity, uinode, stack_index, transform, visibility, maybe_clip, computed_target, debug) in
@@ -287,5 +296,74 @@ pub fn extract_debug_overlay(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::{system::RunSystemOnce, world::World};
+    use bevy_reflect::structs::Struct;
+    use bevy_render::{sync_world::RenderEntity, MainWorld};
+
+    /// A main world holding one visible 10x10 node targeting a camera.
+    fn main_world() -> (World, Entity) {
+        let mut world = World::new();
+        world.init_resource::<GlobalUiDebugOptions>();
+        world.init_resource::<UiStack>();
+        let render_camera = Entity::from_raw_u32(1).unwrap();
+        let camera = world.spawn(RenderEntity::from(render_camera)).id();
+        let mut target = ComputedUiTargetCamera::default();
+        *target
+            .field_mut("camera")
+            .unwrap()
+            .try_downcast_mut::<Entity>()
+            .unwrap() = camera;
+        let node = world
+            .spawn((
+                ComputedNode {
+                    size: Vec2::splat(10.),
+                    inverse_scale_factor: 1.,
+                    ..Default::default()
+                },
+                UiGlobalTransform::default(),
+                InheritedVisibility::VISIBLE,
+                target,
+            ))
+            .id();
+        (world, node)
+    }
+
+    fn extracted_outlines(main_world: World) -> usize {
+        let mut render_world = World::new();
+        render_world.init_resource::<ExtractedUiNodes>();
+        render_world.insert_resource(MainWorld::default());
+        **render_world.resource_mut::<MainWorld>() = main_world;
+        render_world.run_system_once(extract_debug_overlay).unwrap();
+        render_world.resource::<ExtractedUiNodes>().uinodes.len()
+    }
+
+    #[test]
+    fn the_overlay_outlines_only_nodes_it_is_enabled_for() {
+        let (world, _) = main_world();
+        assert_eq!(extracted_outlines(world), 0, "off");
+
+        let (mut world, _) = main_world();
+        world.resource_mut::<GlobalUiDebugOptions>().enabled = true;
+        assert_eq!(extracted_outlines(world), 1, "on globally");
+
+        // A node's own options turn it on while the global overlay is off.
+        let (mut world, node) = main_world();
+        world.entity_mut(node).insert(UiDebugOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(extracted_outlines(world), 1, "on for a node");
+
+        // Or off while it is on.
+        let (mut world, node) = main_world();
+        world.resource_mut::<GlobalUiDebugOptions>().enabled = true;
+        world.entity_mut(node).insert(UiDebugOptions::default());
+        assert_eq!(extracted_outlines(world), 0, "off for a node");
     }
 }
