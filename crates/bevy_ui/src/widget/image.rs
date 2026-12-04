@@ -196,6 +196,10 @@ pub struct ImageNodeSize {
     ///
     /// This field is updated automatically by [`update_image_content_size_system`]
     size: UVec2,
+    /// The visual box and whether the node is measured by its image, as last
+    /// measured: a change to anything else (its colour, flip, atlas index at
+    /// the same size) needs no measuring, so lays nothing out again.
+    measured: Option<VisualBox>,
 }
 
 impl ImageNodeSize {
@@ -329,7 +333,7 @@ pub fn update_image_content_size_system(
         if !matches!(image.image_mode, NodeImageMode::Auto)
             || image.image.id() == TRANSPARENT_IMAGE_HANDLE.id()
         {
-            if image.is_changed() {
+            if image.is_changed() && image_size.measured.take().is_some() {
                 // Remove any existing measure.
                 content_size.clear();
             }
@@ -349,9 +353,10 @@ pub fn update_image_content_size_system(
             if size != image_size.size
                 || computed_target.is_changed()
                 || content_size.is_added()
-                || image.is_changed()
+                || image_size.measured != Some(image.visual_box)
             {
                 image_size.size = size;
+                image_size.measured = Some(image.visual_box);
                 content_size.set(NodeMeasure::Image(ImageMeasure {
                     // multiply the image size by the scale factor to get the physical size
                     size: size.as_vec2() * computed_target.scale_factor(),
@@ -359,5 +364,51 @@ pub fn update_image_content_size_system(
                 }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::{App, Update};
+
+    #[derive(Resource, Default)]
+    struct Measured(usize);
+
+    fn record(mut measured: ResMut<Measured>, changed: Query<(), Changed<ContentSize>>) {
+        measured.0 += changed.iter().count();
+    }
+
+    /// A change that cannot change the image's size (its tint, say) does not
+    /// measure it again, so lays nothing out again; one that can, does.
+    #[test]
+    fn only_a_size_change_measures_an_image_again() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<TextureAtlasLayout>>()
+            .init_resource::<Measured>();
+        app.add_systems(Update, (update_image_content_size_system, record).chain());
+        let image = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let node = app
+            .world_mut()
+            .spawn((Node::default(), ImageNode::new(image)))
+            .id();
+        app.update();
+        let measured = |app: &App| app.world().resource::<Measured>().0;
+        assert_eq!(measured(&app), 1, "measured once");
+
+        app.world_mut().get_mut::<ImageNode>(node).unwrap().color = Color::BLACK;
+        app.update();
+        assert_eq!(measured(&app), 1, "a tint is no measure");
+
+        app.world_mut()
+            .get_mut::<ImageNode>(node)
+            .unwrap()
+            .visual_box = VisualBox::PaddingBox;
+        app.update();
+        assert_eq!(measured(&app), 2, "the visual box is");
     }
 }
