@@ -8,7 +8,7 @@ use crate::{
 };
 use bevy_ecs::{
     change_detection::{DetectChanges, DetectChangesMut},
-    entity::Entity,
+    entity::{Entity, EntityHashSet},
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
     query::{Added, Changed, Or, With},
@@ -93,15 +93,27 @@ pub type UiGeometryInputsChanged<'w, 's> = Query<
 >;
 
 /// Notes for [`ui_layout_system`] that a geometry input outside the layout
-/// tree changed since its last run. Runs just before it, in
-/// [`UiSystems::Layout`](crate::UiSystems::Layout).
+/// tree changed or was removed since its last run, and which nodes' children
+/// changed. Runs just before it, in [`UiSystems::Layout`](crate::UiSystems::Layout).
 pub fn detect_ui_geometry_inputs(
     mut ui_surface: ResMut<UiSurface>,
     geometry_inputs_changed: UiGeometryInputsChanged,
+    children_changed: Query<Entity, (With<Node>, Changed<Children>)>,
+    mut removed_child_ofs: RemovedComponents<ChildOf>,
+    mut removed_scroll_positions: RemovedComponents<ScrollPosition>,
+    mut removed_ignore_scrolls: RemovedComponents<IgnoreScroll>,
+    mut removed_layout_configs: RemovedComponents<LayoutConfig>,
+    mut removed_outlines: RemovedComponents<Outline>,
 ) {
-    if !geometry_inputs_changed.is_empty() {
+    let removed = removed_child_ofs.read().count()
+        + removed_scroll_positions.read().count()
+        + removed_ignore_scrolls.read().count()
+        + removed_layout_configs.read().count()
+        + removed_outlines.read().count();
+    if removed > 0 || !geometry_inputs_changed.is_empty() {
         ui_surface.geometry_inputs_changed = true;
     }
+    ui_surface.children_changed.extend(children_changed.iter());
 }
 
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
@@ -140,6 +152,7 @@ pub fn ui_layout_system(
     #[cfg(feature = "ghost_nodes")] ghost_node_query: Query<(), With<GhostNode>>,
 ) {
     let mut layout_inputs_changed = core::mem::take(&mut ui_surface.geometry_inputs_changed);
+    let detected_children_changed = core::mem::take(&mut ui_surface.children_changed);
 
     // Sync Node and ContentSize to Taffy for all nodes
     node_query
@@ -210,9 +223,11 @@ pub fn ui_layout_system(
             ui_surface: &mut UiSurface,
             ui_children: &UiChildren,
             added_node_query: &Query<(), Added<Node>>,
+            detected_children_changed: &EntityHashSet,
             entity: Entity,
         ) {
             let children_changed = ui_children.is_changed(entity)
+                || detected_children_changed.contains(&entity)
                 || ui_children
                     .iter_ui_children(entity)
                     .any(|child| added_node_query.contains(child));
@@ -227,7 +242,13 @@ pub fn ui_layout_system(
             }
 
             for child in ui_children.iter_ui_children(entity) {
-                update_children_recursively(ui_surface, ui_children, added_node_query, child);
+                update_children_recursively(
+                    ui_surface,
+                    ui_children,
+                    added_node_query,
+                    detected_children_changed,
+                    child,
+                );
             }
         }
 
@@ -235,6 +256,7 @@ pub fn ui_layout_system(
             &mut ui_surface,
             &ui_children,
             &added_node_query,
+            &detected_children_changed,
             ui_root_entity,
         );
 
@@ -436,8 +458,12 @@ pub fn ui_layout_system(
 #[cfg(test)]
 mod tests {
     use crate::{
-        layout::ui_surface::UiSurface, prelude::*, ui_layout_system,
-        update::propagate_ui_target_cameras, ContentSize, LayoutContext,
+        layout::{detect_ui_geometry_inputs, ui_surface::UiSurface},
+        prelude::*,
+        ui_layout_system,
+        ui_transform::UiGlobalTransform,
+        update::propagate_ui_target_cameras,
+        ContentSize, LayoutContext,
     };
     use bevy_app::{App, HierarchyPropagatePlugin, PostUpdate, PropagateSet, TaskPoolPlugin};
     use bevy_camera::{Camera, Camera2d, ComputedCameraValues, RenderTargetInfo, Viewport};
@@ -476,6 +502,7 @@ mod tests {
             (
                 ApplyDeferred,
                 propagate_ui_target_cameras,
+                detect_ui_geometry_inputs,
                 ui_layout_system,
                 mark_dirty_trees,
                 sync_simple_transforms,
@@ -519,6 +546,119 @@ mod tests {
         ));
 
         app
+    }
+
+    fn global_translation(app: &App, entity: Entity) -> Vec2 {
+        app.world()
+            .get::<UiGlobalTransform>(entity)
+            .unwrap()
+            .affine()
+            .translation
+    }
+
+    /// A transform changed on a frame nothing else changed moves the node.
+    #[test]
+    fn a_ui_transform_change_on_a_clean_frame_moves_the_node() {
+        let mut app = setup_ui_test_app();
+        let node = app
+            .world_mut()
+            .spawn(Node {
+                width: Val::Px(10.),
+                height: Val::Px(10.),
+                ..default()
+            })
+            .id();
+        app.update();
+        app.update();
+        let settled = global_translation(&app, node);
+
+        app.world_mut()
+            .get_mut::<UiTransform>(node)
+            .unwrap()
+            .translation = Val2::px(20., 0.);
+        app.update();
+        assert_eq!(global_translation(&app, node), settled + Vec2::new(20., 0.));
+    }
+
+    /// Removing a scroll position (a geometry input outside the layout tree)
+    /// moves the scrolled child back.
+    #[test]
+    fn a_removed_scroll_position_moves_the_child_back() {
+        let mut app = setup_ui_test_app();
+        let world = app.world_mut();
+        let child = world
+            .spawn(Node {
+                width: Val::Px(10.),
+                height: Val::Px(200.),
+                ..default()
+            })
+            .id();
+        let root = world
+            .spawn((
+                Node {
+                    width: Val::Px(10.),
+                    height: Val::Px(50.),
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                ScrollPosition(Vec2::new(0., 30.)),
+            ))
+            .add_child(child)
+            .id();
+        app.update();
+        app.update();
+        let scrolled = global_translation(&app, child);
+
+        app.world_mut().entity_mut(root).remove::<ScrollPosition>();
+        app.update();
+        assert_eq!(
+            global_translation(&app, child),
+            scrolled + Vec2::new(0., 30.)
+        );
+    }
+
+    /// Children reordered after the change detection ran but before layout,
+    /// on a frame layout skips, still reach the layout tree on the next.
+    #[test]
+    fn children_reordered_between_detection_and_layout_reach_the_tree() {
+        #[derive(Resource, Default)]
+        struct Reorder(Option<(Entity, Entity)>);
+        fn reorder(mut reorder: ResMut<Reorder>, mut commands: Commands) {
+            if let Some((parent, child)) = reorder.0.take() {
+                commands.entity(parent).insert_children(0, &[child]);
+            }
+        }
+
+        let mut app = setup_ui_test_app();
+        app.init_resource::<Reorder>();
+        app.add_systems(
+            PostUpdate,
+            reorder
+                .after(detect_ui_geometry_inputs)
+                .before(ui_layout_system),
+        );
+        let world = app.world_mut();
+        let a = world.spawn(Node::default()).id();
+        let b = world.spawn(Node::default()).id();
+        let root = world.spawn(Node::default()).add_children(&[a, b]).id();
+        app.update();
+        app.update();
+
+        app.world_mut().resource_mut::<Reorder>().0 = Some((root, b));
+        app.update();
+        app.update();
+        let world = app.world();
+        assert_eq!(
+            world.get::<Children>(root).unwrap().to_vec(),
+            vec![b, a],
+            "reordered"
+        );
+        let ui_surface = world.resource::<UiSurface>();
+        let taffy = |entity: Entity| ui_surface.entity_to_taffy[&entity].id;
+        assert_eq!(
+            ui_surface.taffy.children(taffy(root)).unwrap(),
+            vec![taffy(b), taffy(a)]
+        );
     }
 
     #[test]

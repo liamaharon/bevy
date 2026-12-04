@@ -51,10 +51,12 @@ pub fn update_clipping_system(
     mut removed_nodes: RemovedComponents<Node>,
     mut removed_children: RemovedComponents<Children>,
     mut removed_override_clips: RemovedComponents<OverrideClip>,
+    mut removed_child_ofs: RemovedComponents<ChildOf>,
 ) {
     let removed = removed_nodes.read().count()
         + removed_children.read().count()
-        + removed_override_clips.read().count();
+        + removed_override_clips.read().count()
+        + removed_child_ofs.read().count();
     if removed == 0 && clip_inputs_changed.is_empty() {
         return;
     }

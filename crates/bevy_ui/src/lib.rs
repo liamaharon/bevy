@@ -194,7 +194,7 @@ impl Plugin for UiPlugin {
                 propagate_ui_target_cameras
                     .in_set(UiSystems::Prepare)
                     .before(bevy_app::TransformGizmoRenderStep),
-                layout::detect_ui_geometry_inputs
+                detect_ui_geometry_inputs
                     .in_set(UiSystems::Layout)
                     .before(ui_layout_system),
                 ui_layout_system

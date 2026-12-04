@@ -4,7 +4,6 @@ use core::ops::{Deref, DerefMut};
 use bevy_platform::collections::hash_map::Entry;
 use taffy::TaffyTree;
 
-#[cfg(feature = "ghost_nodes")]
 use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::{
     entity::{Entity, EntityHashMap},
@@ -67,6 +66,11 @@ pub struct UiSurface {
     /// Set by [`super::detect_ui_geometry_inputs`] when a geometry input
     /// outside the layout tree changed; taken by the next layout.
     pub(super) geometry_inputs_changed: bool,
+    /// Nodes [`super::detect_ui_geometry_inputs`] saw with changed children
+    /// since the last layout, so a change it saw that layout's own change
+    /// ticks have already passed (made between the two, on a frame layout
+    /// skipped) still updates their children.
+    pub(super) children_changed: EntityHashSet,
 }
 
 fn _assert_send_sync_ui_surface_impl_safe() {
@@ -102,6 +106,7 @@ impl Default for UiSurface {
             #[cfg(feature = "ghost_nodes")]
             dirty_ghost_children_scratch: EntityHashSet::new(),
             geometry_inputs_changed: true,
+            children_changed: EntityHashSet::new(),
         }
     }
 }
