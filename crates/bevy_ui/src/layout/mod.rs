@@ -76,6 +76,7 @@ pub enum LayoutError {
 /// arrives as a UI parent's changed children, which
 /// [`detect_ui_geometry_inputs`] collects anyway; a changed transform only
 /// moves the node and its descendants.)
+#[cfg(not(feature = "ghost_nodes"))]
 pub type UiGeometryInputsChanged<'w, 's> = Query<
     'w,
     's,
@@ -87,6 +88,25 @@ pub type UiGeometryInputsChanged<'w, 's> = Query<
             Changed<Outline>,
             Changed<LayoutConfig>,
             Changed<IgnoreScroll>,
+        )>,
+    ),
+>;
+
+/// With ghost nodes a node can move between two ghosts, which changes only
+/// the ghosts' children (ghosts are not nodes), so its own `ChildOf` is read.
+#[cfg(feature = "ghost_nodes")]
+pub type UiGeometryInputsChanged<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<Node>,
+        Or<(
+            Changed<ScrollPosition>,
+            Changed<Outline>,
+            Changed<LayoutConfig>,
+            Changed<IgnoreScroll>,
+            Changed<ChildOf>,
         )>,
     ),
 >;

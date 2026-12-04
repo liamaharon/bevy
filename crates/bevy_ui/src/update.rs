@@ -22,6 +22,27 @@ use bevy_ecs::{
 };
 use bevy_math::{Rect, UVec2};
 
+/// What makes [`update_clipping_system`] run. A node only changes clipping
+/// parent when a UI parent's children change, so `Changed<Children>` covers a
+/// new `ChildOf` without a second column of ticks read on every node table;
+/// with ghost nodes a node can move between ghosts (not nodes), so its own
+/// `ChildOf` is read there.
+#[cfg(not(feature = "ghost_nodes"))]
+type ClipInputsChanged = Or<(
+    Changed<Node>,
+    Changed<ComputedNode>,
+    Changed<Children>,
+    Added<OverrideClip>,
+)>;
+#[cfg(feature = "ghost_nodes")]
+type ClipInputsChanged = Or<(
+    Changed<Node>,
+    Changed<ComputedNode>,
+    Changed<Children>,
+    Added<OverrideClip>,
+    Changed<ChildOf>,
+)>;
+
 /// Updates clipping for all nodes
 ///
 /// Skipped on frames where no node's size, style, clip override or place in
@@ -42,21 +63,7 @@ pub fn update_clipping_system(
     )>,
     ui_children: UiChildren,
     mut ui_surface: ResMut<UiSurface>,
-    clip_inputs_changed: Query<
-        (),
-        (
-            With<Node>,
-            // A node only changes clipping parent when a UI parent's
-            // children change, so `Changed<Children>` covers a new `ChildOf`
-            // without a second column of ticks read on every node table.
-            Or<(
-                Changed<Node>,
-                Changed<ComputedNode>,
-                Changed<Children>,
-                Added<OverrideClip>,
-            )>,
-        ),
-    >,
+    clip_inputs_changed: Query<(), (With<Node>, ClipInputsChanged)>,
     transforms: Query<Ref<UiGlobalTransform>>,
     mut clipping_nodes: Local<Vec<Entity>>,
     mut removed_nodes: RemovedComponents<Node>,

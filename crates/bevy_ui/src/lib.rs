@@ -144,6 +144,9 @@ impl Plugin for UiPlugin {
         app.init_resource::<UiSurface>()
             .init_resource::<UiScale>()
             .init_resource::<UiStack>()
+            .init_resource::<stack::UiStackStructureChanged>()
+            .add_observer(stack::note_node_added)
+            .add_observer(stack::note_child_of_inserted)
             .configure_sets(
                 PostUpdate,
                 (

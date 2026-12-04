@@ -10,6 +10,38 @@ use bevy_reflect::std_traits::ReflectDefault;
 use bevy_reflect::Reflect;
 use core::ops::Range;
 
+/// Notes that a node arrived or a node's parent changed since
+/// [`ui_stack_system`] last ran, so it need not read every node's `Node` and
+/// `ChildOf` change ticks each frame: with hundreds of nodes over hundreds of
+/// archetype tables those two columns cost a low-end phone a few hundred
+/// microseconds a frame while nothing changed. Both events are exact: `Add`
+/// fires whenever `Node` is newly added (a late `Node` on an entity that
+/// already had a `ZIndex` brings no new `ZIndex`), and `ChildOf` is immutable,
+/// so being inserted is its only change (a root parented to a non-UI entity
+/// changes no UI parent's `Children`).
+#[derive(Resource, Default, Debug)]
+pub struct UiStackStructureChanged(pub(crate) bool);
+
+/// [`UiStackStructureChanged`]: a node arrived.
+pub(crate) fn note_node_added(
+    _: On<Add, crate::Node>,
+    mut changed: ResMut<UiStackStructureChanged>,
+) {
+    changed.0 = true;
+}
+
+/// [`UiStackStructureChanged`]: a node's parent changed. Other entities'
+/// parents (a map piece's, say) are no stack input.
+pub(crate) fn note_child_of_inserted(
+    insert: On<Insert, ChildOf>,
+    nodes: Query<(), With<crate::Node>>,
+    mut changed: ResMut<UiStackStructureChanged>,
+) {
+    if nodes.contains(insert.entity) {
+        changed.0 = true;
+    }
+}
+
 /// The order of the node in the UI layout.
 /// Nodes with a higher stack index are drawn on top of and receive interactions before nodes with lower stack indices.
 ///
@@ -65,16 +97,22 @@ pub fn ui_stack_system(
     ui_children: UiChildren,
     zindex_query: Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
     mut update_query: Query<&mut ComputedStackIndex>,
-    // `Node` requires `ZIndex`, so a new node is a changed `ZIndex`; and a
-    // node only changes place in the stack when a UI parent's children
-    // change, which a new `ChildOf` does too. So `Added<Node>` and
-    // `Changed<ChildOf>` add nothing here: each filter is one more column of
-    // change ticks read on every node table, every frame.
     stack_inputs_changed: Query<
         (),
         (
             With<ComputedStackIndex>,
             Or<(Changed<ZIndex>, Changed<GlobalZIndex>, Changed<Children>)>,
+        ),
+    >,
+    // A node's arrival and a node's new parent: from
+    // [`UiStackStructureChanged`] where its observers are registered (the UI
+    // plugin), else scanned.
+    structure_noted: Option<ResMut<UiStackStructureChanged>>,
+    structure_changed: Query<
+        (),
+        (
+            With<ComputedStackIndex>,
+            Or<(Added<crate::Node>, Changed<ChildOf>)>,
         ),
     >,
     mut removed: (
@@ -102,7 +140,15 @@ pub fn ui_stack_system(
             .filter(|entity| nodes.contains(*entity))
             .count()
         > 0;
-    if !removed_any && stack_inputs_changed.is_empty() && !ui_stack.uinodes.is_empty() {
+    let structure_changed = match structure_noted {
+        Some(mut noted) => core::mem::take(&mut noted.0),
+        None => !structure_changed.is_empty(),
+    };
+    if !removed_any
+        && !structure_changed
+        && stack_inputs_changed.is_empty()
+        && !ui_stack.uinodes.is_empty()
+    {
         return;
     }
     ui_stack.partition.clear();
@@ -441,12 +487,23 @@ mod tests {
         assert_eq!(world.resource::<UiStack>().uinodes, vec![root, b, a]);
     }
 
-    /// The stack rebuilds for each hierarchy change (through a changed
-    /// `ZIndex` or `Children`) and skips a parent change outside the UI.
+    /// The stack rebuilds for each hierarchy change and skips a parent
+    /// change outside the UI, with the plugin's observers and without them.
     #[test]
     fn hierarchy_changes_reach_the_stack() {
+        for observed in [true, false] {
+            hierarchy_changes_reach_the_stack_with(observed);
+        }
+    }
+
+    fn hierarchy_changes_reach_the_stack_with(observed: bool) {
         let mut world = World::default();
         world.init_resource::<UiStack>();
+        if observed {
+            world.init_resource::<super::UiStackStructureChanged>();
+            world.add_observer(super::note_node_added);
+            world.add_observer(super::note_child_of_inserted);
+        }
         let a = world.spawn(node_without_zindex("a")).id();
         let b = world.spawn(node_without_zindex("b")).id();
         let root = world
@@ -496,6 +553,26 @@ mod tests {
         let d = world.spawn(node_without_zindex("d")).id();
         assert!(rebuilt(&mut world), "a new root");
         assert!(world.resource::<UiStack>().uinodes.contains(&d));
+        // A late `Node` on an entity that already had a `ZIndex`: no new
+        // `ZIndex`, only the node.
+        let late = world.spawn(ZIndex(2)).id();
+        assert!(!rebuilt(&mut world), "a ZIndex alone");
+        world.entity_mut(late).insert(Node::default());
+        assert!(rebuilt(&mut world), "a late Node");
+        assert!(world.resource::<UiStack>().uinodes.contains(&late));
+        // Removed and added again: its `ZIndex` and stack index stay.
+        world.entity_mut(late).remove::<Node>();
+        assert!(rebuilt(&mut world), "a removed Node");
+        assert!(!world.resource::<UiStack>().uinodes.contains(&late));
+        world.entity_mut(late).insert(Node::default());
+        assert!(rebuilt(&mut world), "a Node added again");
+        assert!(world.resource::<UiStack>().uinodes.contains(&late));
+        // A root parented to a non-UI entity stops being a root: only that
+        // entity's children change.
+        let scope = world.spawn_empty().id();
+        world.entity_mut(scope).add_children(&[late]);
+        assert!(rebuilt(&mut world), "a root under a non-UI parent");
+        assert!(!world.resource::<UiStack>().uinodes.contains(&late));
         // A parent change outside the UI is no stack input.
         let parent = world.spawn_empty().id();
         let piece = world.spawn_empty().id();
