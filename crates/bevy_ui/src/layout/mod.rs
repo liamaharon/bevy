@@ -248,6 +248,7 @@ pub fn ui_layout_system(
     if !layout_inputs_changed {
         return;
     }
+    ui_surface.clip_inputs_changed = true;
 
     for ui_root_entity in ui_root_node_query.iter() {
         fn update_children_recursively(
@@ -590,7 +591,7 @@ mod tests {
         ui_layout_system,
         ui_transform::UiGlobalTransform,
         update::propagate_ui_target_cameras,
-        ContentSize, LayoutContext,
+        CalculatedClip, ContentSize, LayoutContext,
     };
     use bevy_app::{App, HierarchyPropagatePlugin, PostUpdate, PropagateSet, TaskPoolPlugin};
     use bevy_camera::{Camera, Camera2d, ComputedCameraValues, RenderTargetInfo, Viewport};
@@ -772,6 +773,131 @@ mod tests {
             assert!(partial.abs_diff_eq(full, 1e-4), "{partial:?} != {full:?}");
         }
         assert_ne!(partial[1], partial[0], "moved");
+    }
+
+    /// A test app that also clips, and a clipping node (at 100, 0) holding
+    /// two leaves.
+    fn setup_clipping_test_app() -> (App, [Entity; 3]) {
+        let mut app = setup_ui_test_app();
+        app.add_systems(
+            PostUpdate,
+            crate::update::update_clipping_system.after(ui_layout_system),
+        );
+        let world = app.world_mut();
+        let leaf = || Node {
+            width: Val::Px(10.),
+            height: Val::Px(10.),
+            ..default()
+        };
+        let a = world.spawn(leaf()).id();
+        let b = world.spawn(leaf()).id();
+        let clip = world
+            .spawn(Node {
+                width: Val::Px(50.),
+                height: Val::Px(40.),
+                overflow: Overflow::clip(),
+                ..default()
+            })
+            .add_children(&[a, b])
+            .id();
+        world
+            .spawn(Node {
+                width: Val::Px(500.),
+                height: Val::Px(100.),
+                padding: UiRect::left(Val::Px(100.)),
+                ..default()
+            })
+            .add_child(clip);
+        app.update();
+        app.update();
+        (app, [clip, a, b])
+    }
+
+    fn clip_of(app: &App, entity: Entity) -> Rect {
+        app.world().get::<CalculatedClip>(entity).unwrap().clip
+    }
+
+    /// Moving a clipping node by its transform alone (no layout) moves the
+    /// clip of what it holds.
+    #[test]
+    fn a_transform_only_move_of_a_clipping_node_moves_its_clip() {
+        let (mut app, [clip, a, b]) = setup_clipping_test_app();
+        let settled = clip_of(&app, a);
+        assert_eq!(
+            settled,
+            Rect::from_center_size(global_translation(&app, clip), Vec2::new(50., 40.))
+        );
+
+        app.world_mut()
+            .get_mut::<UiTransform>(clip)
+            .unwrap()
+            .translation = Val2::px(20., 5.);
+        app.update();
+        let offset = Vec2::new(20., 5.);
+        for leaf in [a, b] {
+            let moved = clip_of(&app, leaf);
+            assert_eq!(moved.min, settled.min + offset);
+            assert_eq!(moved.max, settled.max + offset);
+        }
+    }
+
+    /// A node placed after layout by something other than layout (a popover,
+    /// say) still moves the clip of what it holds.
+    #[test]
+    fn a_clipping_node_placed_after_layout_moves_its_clip() {
+        let (mut app, [_, a, _]) = setup_clipping_test_app();
+        let settled = clip_of(&app, a);
+        fn place(mut transforms: Query<&mut UiGlobalTransform, With<Children>>) {
+            for mut transform in &mut transforms {
+                if transform.translation.x < 150. {
+                    *transform = UiGlobalTransform::from_xy(
+                        transform.translation.x + 30.,
+                        transform.translation.y,
+                    );
+                }
+            }
+        }
+        // Only the clipping node (at 125) has children and sits left of 150.
+        app.add_systems(
+            PostUpdate,
+            place
+                .after(ui_layout_system)
+                .before(crate::update::update_clipping_system),
+        );
+        app.update();
+        let moved = clip_of(&app, a);
+        assert_eq!(moved.min, settled.min + Vec2::new(30., 0.));
+    }
+
+    /// Moving a node that clips nothing by its transform alone runs no
+    /// clipping: no clip can have changed.
+    #[test]
+    fn a_transform_only_move_of_a_leaf_skips_clipping() {
+        let (mut app, [clip, a, b]) = setup_clipping_test_app();
+        let settled = clip_of(&app, b);
+        let sentinel = Rect::new(-1., -1., -1., -1.);
+        app.world_mut()
+            .get_mut::<CalculatedClip>(b)
+            .unwrap()
+            .bypass_change_detection()
+            .clip = sentinel;
+
+        let before = global_translation(&app, a);
+        app.world_mut()
+            .get_mut::<UiTransform>(a)
+            .unwrap()
+            .translation = Val2::px(7., 0.);
+        app.update();
+        assert_eq!(global_translation(&app, a), before + Vec2::new(7., 0.));
+        assert_eq!(clip_of(&app, b), sentinel, "clipping skipped");
+
+        // Moving the clipping node does run it.
+        app.world_mut()
+            .get_mut::<UiTransform>(clip)
+            .unwrap()
+            .translation = Val2::px(1., 0.);
+        app.update();
+        assert_eq!(clip_of(&app, b).min, settled.min + Vec2::new(1., 0.));
     }
 
     /// Removing a scroll position (a geometry input outside the layout tree)

@@ -78,6 +78,11 @@ pub struct UiSurface {
     /// full layout: a frame on which only transforms changed moves the nodes
     /// from it, without laying anything out.
     pub(super) local_centers: EntityHashMap<Vec2>,
+    /// Set by each full layout, taken by
+    /// [`update_clipping_system`](crate::update::update_clipping_system):
+    /// layout writes geometry a clip reads without marking it changed (a
+    /// node's border, padding and scrollbar size).
+    pub(crate) clip_inputs_changed: bool,
 }
 
 fn _assert_send_sync_ui_surface_impl_safe() {
@@ -116,6 +121,7 @@ impl Default for UiSurface {
             children_changed: EntityHashSet::new(),
             transforms_changed: EntityHashSet::new(),
             local_centers: EntityHashMap::default(),
+            clip_inputs_changed: true,
         }
     }
 }

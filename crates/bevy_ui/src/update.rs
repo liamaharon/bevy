@@ -8,21 +8,28 @@ use crate::{
 };
 
 use super::ComputedNode;
+use crate::layout::ui_surface::UiSurface;
 use bevy_app::Propagate;
 use bevy_camera::Camera;
 use bevy_ecs::{
+    change_detection::DetectChanges,
     entity::Entity,
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
     query::{Added, Changed, Has, Or, With},
-    system::{Commands, Query, Res},
+    system::{Commands, Local, Query, Res, ResMut},
+    world::Ref,
 };
 use bevy_math::{Rect, UVec2};
 
 /// Updates clipping for all nodes
 ///
-/// Skipped on frames where no node's size, position, style, clip override or
-/// place in the hierarchy changed: every clip would come out the same.
+/// Skipped on frames where no node's size, style, clip override or place in
+/// the hierarchy changed, no layout ran and no clipping node moved: every
+/// clip would come out the same. A clip only reads the position of the node
+/// that clips, so a node moved by its transform alone (an animated one, say)
+/// is a clipping input only if it, or a node it holds, clips; moving the
+/// others clips nothing differently.
 pub fn update_clipping_system(
     mut commands: Commands,
     root_nodes: UiRootNodes,
@@ -34,6 +41,7 @@ pub fn update_clipping_system(
         Has<OverrideClip>,
     )>,
     ui_children: UiChildren,
+    mut ui_surface: ResMut<UiSurface>,
     clip_inputs_changed: Query<
         (),
         (
@@ -41,18 +49,20 @@ pub fn update_clipping_system(
             Or<(
                 Changed<Node>,
                 Changed<ComputedNode>,
-                Changed<UiGlobalTransform>,
                 Changed<Children>,
                 Changed<ChildOf>,
                 Added<OverrideClip>,
             )>,
         ),
     >,
+    transforms: Query<Ref<UiGlobalTransform>>,
+    mut clipping_nodes: Local<Vec<Entity>>,
     mut removed_nodes: RemovedComponents<Node>,
     mut removed_children: RemovedComponents<Children>,
     mut removed_override_clips: RemovedComponents<OverrideClip>,
     mut removed_child_ofs: RemovedComponents<ChildOf>,
 ) {
+    let laid_out = core::mem::take(&mut ui_surface.clip_inputs_changed);
     // A removal from an entity that is not (or no longer) a node is no
     // clipping input; a despawned node's `Node` removal is.
     let removed = removed_nodes.read().count()
@@ -62,14 +72,25 @@ pub fn update_clipping_system(
             .chain(removed_child_ofs.read())
             .filter(|entity| node_query.contains(*entity))
             .count();
-    if removed == 0 && clip_inputs_changed.is_empty() {
+    // Whoever moved it: layout, its transform-only pass, or a widget that
+    // places nodes after layout (a popover, a scrollbar thumb).
+    let clipping_node_moved = || {
+        clipping_nodes.iter().any(|&entity| {
+            transforms
+                .get(entity)
+                .is_ok_and(|transform| transform.is_changed())
+        })
+    };
+    if !laid_out && removed == 0 && !clipping_node_moved() && clip_inputs_changed.is_empty() {
         return;
     }
+    clipping_nodes.clear();
     for root_node in root_nodes.iter() {
         update_clipping(
             &mut commands,
             &ui_children,
             &mut node_query,
+            &mut clipping_nodes,
             root_node,
             None,
         );
@@ -86,6 +107,7 @@ fn update_clipping(
         Option<&mut CalculatedClip>,
         Has<OverrideClip>,
     )>,
+    clipping_nodes: &mut Vec<Entity>,
     entity: Entity,
     mut maybe_inherited_clip: Option<Rect>,
 ) {
@@ -130,6 +152,8 @@ fn update_clipping(
         // The current node doesn't clip, propagate the optional inherited clipping rect to any children
         maybe_inherited_clip
     } else {
+        // Its children's clips read its position: moving it is a clipping input.
+        clipping_nodes.push(entity);
         // Find the current node's clipping rect and intersect it with the inherited clipping rect, if one exists
         // Content isn't clipped at the edges of the node but at the edges of the region specified by [`Node::overflow_clip_margin`].
         //
@@ -143,7 +167,14 @@ fn update_clipping(
     };
 
     for child in ui_children.iter_ui_children(entity) {
-        update_clipping(commands, ui_children, node_query, child, children_clip);
+        update_clipping(
+            commands,
+            ui_children,
+            node_query,
+            clipping_nodes,
+            child,
+            children_clip,
+        );
     }
 }
 
