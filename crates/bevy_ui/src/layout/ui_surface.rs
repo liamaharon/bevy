@@ -64,6 +64,9 @@ pub struct UiSurface {
     taffy_children_scratch: Vec<taffy::NodeId>,
     #[cfg(feature = "ghost_nodes")]
     pub(super) dirty_ghost_children_scratch: EntityHashSet,
+    /// Set by [`super::detect_ui_geometry_inputs`] when a geometry input
+    /// outside the layout tree changed; taken by the next layout.
+    pub(super) geometry_inputs_changed: bool,
 }
 
 fn _assert_send_sync_ui_surface_impl_safe() {
@@ -98,6 +101,7 @@ impl Default for UiSurface {
             taffy_children_scratch: Vec::new(),
             #[cfg(feature = "ghost_nodes")]
             dirty_ghost_children_scratch: EntityHashSet::new(),
+            geometry_inputs_changed: true,
         }
     }
 }

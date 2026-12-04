@@ -65,7 +65,40 @@ pub fn ui_stack_system(
     ui_children: UiChildren,
     zindex_query: Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
     mut update_query: Query<&mut ComputedStackIndex>,
+    stack_inputs_changed: Query<
+        (),
+        (
+            With<ComputedStackIndex>,
+            Or<(
+                // A node's stack index arrives with it.
+                Added<crate::Node>,
+                Changed<ZIndex>,
+                Changed<GlobalZIndex>,
+                Changed<Children>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    mut removed: (
+        RemovedComponents<ComputedStackIndex>,
+        RemovedComponents<ZIndex>,
+        RemovedComponents<GlobalZIndex>,
+        RemovedComponents<ChildOf>,
+        RemovedComponents<Children>,
+        RemovedComponents<crate::Node>,
+    ),
 ) {
+    // Nothing that orders the stack changed: it would come out the same.
+    let removed_any = removed.0.read().count()
+        + removed.1.read().count()
+        + removed.2.read().count()
+        + removed.3.read().count()
+        + removed.4.read().count()
+        + removed.5.read().count()
+        > 0;
+    if !removed_any && stack_inputs_changed.is_empty() && !ui_stack.uinodes.is_empty() {
+        return;
+    }
     ui_stack.partition.clear();
     ui_stack.uinodes.clear();
     visited_root_nodes.clear();

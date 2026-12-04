@@ -12,12 +12,17 @@ use bevy_app::Propagate;
 use bevy_camera::Camera;
 use bevy_ecs::{
     entity::Entity,
-    query::{Has, Or, With},
+    hierarchy::{ChildOf, Children},
+    lifecycle::RemovedComponents,
+    query::{Added, Changed, Has, Or, With},
     system::{Commands, Query, Res},
 };
 use bevy_math::{Rect, UVec2};
 
 /// Updates clipping for all nodes
+///
+/// Skipped on frames where no node's size, position, style, clip override or
+/// place in the hierarchy changed: every clip would come out the same.
 pub fn update_clipping_system(
     mut commands: Commands,
     root_nodes: UiRootNodes,
@@ -29,7 +34,30 @@ pub fn update_clipping_system(
         Has<OverrideClip>,
     )>,
     ui_children: UiChildren,
+    clip_inputs_changed: Query<
+        (),
+        (
+            With<Node>,
+            Or<(
+                Changed<Node>,
+                Changed<ComputedNode>,
+                Changed<UiGlobalTransform>,
+                Changed<Children>,
+                Changed<ChildOf>,
+                Added<OverrideClip>,
+            )>,
+        ),
+    >,
+    mut removed_nodes: RemovedComponents<Node>,
+    mut removed_children: RemovedComponents<Children>,
+    mut removed_override_clips: RemovedComponents<OverrideClip>,
 ) {
+    let removed = removed_nodes.read().count()
+        + removed_children.read().count()
+        + removed_override_clips.read().count();
+    if removed == 0 && clip_inputs_changed.is_empty() {
+        return;
+    }
     for root_node in root_nodes.iter() {
         update_clipping(
             &mut commands,

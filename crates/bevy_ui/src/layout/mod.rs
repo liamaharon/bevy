@@ -6,14 +6,12 @@ use crate::{
     ComputedNode, ComputedUiRenderTargetInfo, ContentSize, Display, IgnoreScroll, LayoutConfig,
     Node, Outline, OverflowAxis, ScrollPosition,
 };
-#[cfg(feature = "ghost_nodes")]
-use bevy_ecs::query::With;
 use bevy_ecs::{
     change_detection::{DetectChanges, DetectChangesMut},
     entity::Entity,
-    hierarchy::Children,
+    hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
-    query::Added,
+    query::{Added, Changed, Or, With},
     system::{Query, ResMut},
     world::Ref,
 };
@@ -73,7 +71,45 @@ pub enum LayoutError {
     TaffyError(taffy::tree::TaffyError),
 }
 
+/// Nodes whose geometry inputs outside the layout tree changed: their
+/// transform, scroll position, outline or rounding, or their place in the
+/// hierarchy.
+pub type UiGeometryInputsChanged<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<Node>,
+        Or<(
+            Changed<UiTransform>,
+            Changed<ScrollPosition>,
+            Changed<Outline>,
+            Changed<LayoutConfig>,
+            Changed<IgnoreScroll>,
+            Changed<Children>,
+            Changed<ChildOf>,
+        )>,
+    ),
+>;
+
+/// Notes for [`ui_layout_system`] that a geometry input outside the layout
+/// tree changed since its last run. Runs just before it, in
+/// [`UiSystems::Layout`](crate::UiSystems::Layout).
+pub fn detect_ui_geometry_inputs(
+    mut ui_surface: ResMut<UiSurface>,
+    geometry_inputs_changed: UiGeometryInputsChanged,
+) {
+    if !geometry_inputs_changed.is_empty() {
+        ui_surface.geometry_inputs_changed = true;
+    }
+}
+
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
+///
+/// A frame on which no layout input changed (no node, content size, render
+/// target, hierarchy or geometry input, see [`detect_ui_geometry_inputs`])
+/// skips the layout and geometry passes: they would write the values every
+/// node already holds.
 pub fn ui_layout_system(
     mut ui_surface: ResMut<UiSurface>,
     ui_root_node_query: UiRootNodes,
@@ -103,6 +139,8 @@ pub fn ui_layout_system(
     #[cfg(feature = "ghost_nodes")] added_ghost_node_query: Query<Entity, Added<GhostNode>>,
     #[cfg(feature = "ghost_nodes")] ghost_node_query: Query<(), With<GhostNode>>,
 ) {
+    let mut layout_inputs_changed = core::mem::take(&mut ui_surface.geometry_inputs_changed);
+
     // Sync Node and ContentSize to Taffy for all nodes
     node_query
         .iter_mut()
@@ -117,6 +155,7 @@ pub fn ui_layout_system(
                 }
                 let measure = content_size.bypass_change_detection().measure.take();
                 ui_surface.upsert_node(&layout_context, entity, &node, measure);
+                layout_inputs_changed = true;
             }
         });
 
@@ -124,6 +163,7 @@ pub fn ui_layout_system(
     #[cfg(not(feature = "ghost_nodes"))]
     {
         for entity in removed_children.read() {
+            layout_inputs_changed = true;
             ui_surface.try_remove_children(entity);
         }
     }
@@ -136,12 +176,14 @@ pub fn ui_layout_system(
             .iter()
             .chain(removed_ghost_nodes.read())
         {
+            layout_inputs_changed = true;
             if let Some(parent) = ui_children.get_parent(entity) {
                 ui_surface.dirty_ghost_children_scratch.insert(parent);
             }
         }
 
         for entity in removed_children.read() {
+            layout_inputs_changed = true;
             ui_surface.try_remove_children(entity);
             if ghost_node_query.contains(entity)
                 && let Some(parent) = ui_children.get_parent(entity)
@@ -155,8 +197,13 @@ pub fn ui_layout_system(
     ui_surface.remove_entities(
         removed_nodes
             .read()
-            .filter(|entity| !node_query.contains(*entity)),
+            .filter(|entity| !node_query.contains(*entity))
+            .inspect(|_| layout_inputs_changed = true),
     );
+
+    if !layout_inputs_changed {
+        return;
+    }
 
     for ui_root_entity in ui_root_node_query.iter() {
         fn update_children_recursively(
