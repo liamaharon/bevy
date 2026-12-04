@@ -104,12 +104,19 @@ pub fn detect_ui_geometry_inputs(
     mut removed_ignore_scrolls: RemovedComponents<IgnoreScroll>,
     mut removed_layout_configs: RemovedComponents<LayoutConfig>,
     mut removed_outlines: RemovedComponents<Outline>,
+    nodes: Query<(), With<Node>>,
 ) {
-    let removed = removed_child_ofs.read().count()
-        + removed_scroll_positions.read().count()
-        + removed_ignore_scrolls.read().count()
-        + removed_layout_configs.read().count()
-        + removed_outlines.read().count();
+    // Only a node that is still one: a despawned node's `Node` removal
+    // reaches layout itself, and every other entity (a despawned map piece's
+    // `ChildOf`, say) is no layout input.
+    let removed = removed_child_ofs
+        .read()
+        .chain(removed_scroll_positions.read())
+        .chain(removed_ignore_scrolls.read())
+        .chain(removed_layout_configs.read())
+        .chain(removed_outlines.read())
+        .filter(|entity| nodes.contains(*entity))
+        .count();
     if removed > 0 || !geometry_inputs_changed.is_empty() {
         ui_surface.geometry_inputs_changed = true;
     }
@@ -615,6 +622,37 @@ mod tests {
             global_translation(&app, child),
             scrolled + Vec2::new(0., 30.)
         );
+    }
+
+    /// Despawning an entity outside the UI (a map piece's child, say) is no
+    /// layout input.
+    #[test]
+    fn a_despawn_outside_the_ui_leaves_layout_clean() {
+        #[derive(Resource, Default)]
+        struct Detected(bool);
+        fn record(ui_surface: Res<UiSurface>, mut detected: ResMut<Detected>) {
+            detected.0 = ui_surface.geometry_inputs_changed;
+        }
+
+        let mut app = setup_ui_test_app();
+        app.init_resource::<Detected>();
+        app.add_systems(
+            PostUpdate,
+            record
+                .after(detect_ui_geometry_inputs)
+                .before(ui_layout_system),
+        );
+        let world = app.world_mut();
+        world.spawn(Node::default());
+        let parent = world.spawn_empty().id();
+        let child = world.spawn(ChildOf(parent)).id();
+        app.update();
+        app.update();
+        assert!(!app.world().resource::<Detected>().0, "settled");
+
+        app.world_mut().despawn(child);
+        app.update();
+        assert!(!app.world().resource::<Detected>().0, "despawned outside");
     }
 
     /// Children reordered after the change detection ran but before layout,

@@ -53,10 +53,15 @@ pub fn update_clipping_system(
     mut removed_override_clips: RemovedComponents<OverrideClip>,
     mut removed_child_ofs: RemovedComponents<ChildOf>,
 ) {
+    // A removal from an entity that is not (or no longer) a node is no
+    // clipping input; a despawned node's `Node` removal is.
     let removed = removed_nodes.read().count()
-        + removed_children.read().count()
-        + removed_override_clips.read().count()
-        + removed_child_ofs.read().count();
+        + removed_children
+            .read()
+            .chain(removed_override_clips.read())
+            .chain(removed_child_ofs.read())
+            .filter(|entity| node_query.contains(*entity))
+            .count();
     if removed == 0 && clip_inputs_changed.is_empty() {
         return;
     }

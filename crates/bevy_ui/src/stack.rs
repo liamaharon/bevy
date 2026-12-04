@@ -87,14 +87,22 @@ pub fn ui_stack_system(
         RemovedComponents<Children>,
         RemovedComponents<crate::Node>,
     ),
+    nodes: Query<(), With<crate::Node>>,
 ) {
-    // Nothing that orders the stack changed: it would come out the same.
+    // Nothing that orders the stack changed: it would come out the same. A
+    // removal from an entity that is not (or no longer) a node is no stack
+    // input (a despawned map piece's `ChildOf`, say); a despawned node's
+    // `Node` and stack index removals are.
     let removed_any = removed.0.read().count()
-        + removed.1.read().count()
-        + removed.2.read().count()
-        + removed.3.read().count()
-        + removed.4.read().count()
         + removed.5.read().count()
+        + removed
+            .1
+            .read()
+            .chain(removed.2.read())
+            .chain(removed.3.read())
+            .chain(removed.4.read())
+            .filter(|entity| nodes.contains(*entity))
+            .count()
         > 0;
     if !removed_any && stack_inputs_changed.is_empty() && !ui_stack.uinodes.is_empty() {
         return;
