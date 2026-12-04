@@ -15,8 +15,15 @@ use bevy_render::{
 /// The 2D main pass: the opaque, alpha-mask and transparent phases in one
 /// render pass. Upstream draws opaque and alpha-mask in a pass of their own
 /// and keeps depth after each; on tiled GPUs every pass boundary writes the
-/// whole colour and depth targets out and reads them back. Depth is used
-/// only within this pass, so it is not kept.
+/// whole colour and depth targets out and reads them back.
+///
+/// Depth is stored, although nothing reads it after this pass. The 2D depth
+/// format has no stencil aspect, which wgpu treats as stored, so discarding
+/// depth alone is a "divergent" depth/stencil discard: wgpu then appends a
+/// hidden render pass after this one that clears and stores depth again. That
+/// pass costs a full depth write-out on tiled GPUs, and with it some Android
+/// drivers (Adreno 610, the emulator's gfxstream) lost the device seconds
+/// after launch (Sentry GAMMAFRONT-CLIENT-26/27/28).
 pub fn main_transparent_pass_2d(
     world: &World,
     view: ViewQuery<(
@@ -45,7 +52,7 @@ pub fn main_transparent_pass_2d(
     let diagnostics = diagnostics.as_deref();
 
     let color_attachments = [Some(target.get_color_attachment())];
-    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Discard));
+    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
 
     {
         let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
