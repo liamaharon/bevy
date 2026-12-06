@@ -30,6 +30,7 @@ bevy_sprite_render = { version = "0.19.1", features = [
 ] }
 bevy_transform = { version = "0.19.1" }
 bevy_utils = { version = "0.19.1" }
+bevy_tasks = { version = "0.19.1" }
 bevy_platform = { version = "0.19.1", default-features = false, features = [
   "std",
 ] }
@@ -38,6 +39,7 @@ bevy_text = { version = "0.19.1" }
 
 # other
 bytemuck = { version = "1.5", features = ["derive"] }
+half = { version = "2" }
 derive_more = { version = "2", default-features = false, features = ["from"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 indexmap = { version = "2" }
