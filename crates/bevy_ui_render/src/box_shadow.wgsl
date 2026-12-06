@@ -77,7 +77,12 @@ fn vertex(
     @location(6) bounds: vec2<f32>,
 ) -> BoxShadowVertexOutput {
     var out: BoxShadowVertexOutput;
+#ifdef SHADOW_BAKE
+    // Baking: the quad covers the whole bake texture, uv (0, 0) at its top left.
+    out.position = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+#else
     out.position = view.clip_from_world * vec4(vertex_position, 1.0);
+#endif
     out.point = (uv.xy - 0.5) * bounds;
     out.color = vertex_color;
     out.size = size;
@@ -91,7 +96,12 @@ fn fragment(
     in: BoxShadowVertexOutput,
 ) -> @location(0) vec4<f32> {
     let g = in.color.a * roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, max(in.blur, 0.01), in.radius);
+#ifdef SHADOW_BAKE
+    // The vertex colour is white: `g` is the coverage itself.
+    return vec4(g, 0.0, 0.0, 1.0);
+#else
     return vec4(in.color.rgb, g);
+#endif
 }
 
 

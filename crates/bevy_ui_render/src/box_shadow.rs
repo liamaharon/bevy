@@ -14,7 +14,7 @@ use bevy_ecs::{
         *,
     },
 };
-use bevy_math::{vec2, Affine2, FloatOrd, Rect, Vec2};
+use bevy_math::{vec2, Affine2, FloatOrd, Mat2, Rect, Vec2};
 use bevy_mesh::VertexBufferLayout;
 use bevy_render::sync_world::{MainEntity, TemporaryRenderEntity};
 use bevy_platform::collections::HashMap;
@@ -24,7 +24,7 @@ use bevy_render::{
         binding_types::{sampler, texture_2d, uniform_buffer},
         *,
     },
-    renderer::{RenderDevice, RenderQueue},
+    renderer::{RenderAdapter, RenderDevice, RenderQueue},
     view::*,
     Extract, ExtractSchedule, Render, RenderSystems,
 };
@@ -52,10 +52,9 @@ impl Plugin for BoxShadowPlugin {
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .add_render_command::<TransparentUi, DrawBoxShadows>()
-                .add_render_command::<TransparentUi, DrawBakedBoxShadows>()
                 .init_resource::<ExtractedBoxShadows>()
-                .init_resource::<BakedBoxShadows>()
                 .init_gpu_resource::<BoxShadowMeta>()
+                .init_gpu_resource::<BakedBoxShadows>()
                 .init_gpu_resource::<SpecializedRenderPipelines<BoxShadowPipeline>>()
                 .add_systems(RenderStartup, init_box_shadow_pipeline)
                 .add_systems(
@@ -90,6 +89,8 @@ struct BoxShadowVertex {
 pub struct UiShadowsBatch {
     pub range: Range<u32>,
     pub camera: Entity,
+    /// The bake this shadow is drawn from, if any.
+    pub baked: Option<BakeKey>,
 }
 
 /// Contains the vertices and bind groups to be sent to the GPU
@@ -117,9 +118,17 @@ pub struct BoxShadowPipeline {
     /// A baked shadow's coverage texture and its sampler.
     pub baked_layout: BindGroupLayoutDescriptor,
     pub baked_shader: Handle<Shader>,
+    pub baked_sampler: Sampler,
+    /// Whether this device can render coverage into, and filter, [`BAKE_FORMAT`].
+    pub can_bake: bool,
 }
 
-pub fn init_box_shadow_pipeline(mut commands: Commands, asset_server: Res<AssetServer>) {
+pub fn init_box_shadow_pipeline(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    render_device: Res<RenderDevice>,
+    render_adapter: Res<RenderAdapter>,
+) {
     let view_layout = BindGroupLayoutDescriptor::new(
         "box_shadow_view_layout",
         &BindGroupLayoutEntries::single(
@@ -138,12 +147,23 @@ pub fn init_box_shadow_pipeline(mut commands: Commands, asset_server: Res<AssetS
             ),
         ),
     );
+    let features = render_adapter.get_texture_format_features(BAKE_FORMAT);
 
     commands.insert_resource(BoxShadowPipeline {
         view_layout,
         shader: load_embedded_asset!(asset_server.as_ref(), "box_shadow.wgsl"),
         baked_layout,
         baked_shader: load_embedded_asset!(asset_server.as_ref(), "box_shadow_baked.wgsl"),
+        baked_sampler: render_device.create_sampler(&SamplerDescriptor {
+            label: Some("box_shadow_baked_sampler"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..default()
+        }),
+        can_bake: features
+            .allowed_usages
+            .contains(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING)
+            && features.flags.contains(TextureFormatFeatureFlags::FILTERABLE),
     });
 }
 
@@ -152,8 +172,17 @@ pub struct BoxShadowPipelineKey {
     pub target_format: TextureFormat,
     /// Number of samples, a higher value results in better quality shadows.
     pub samples: u32,
-    /// Draw from a baked coverage texture instead of integrating per pixel.
-    pub baked: bool,
+    pub mode: BoxShadowMode,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub enum BoxShadowMode {
+    /// Integrate the blur in every pixel of the shadow's quad.
+    Integrate,
+    /// Render the shadow's coverage into its bake texture.
+    Bake,
+    /// Draw the shadow from its bake texture.
+    Baked,
 }
 
 impl SpecializedRenderPipeline for BoxShadowPipeline {
@@ -179,19 +208,29 @@ impl SpecializedRenderPipeline for BoxShadowPipeline {
                 VertexFormat::Float32x2,
             ],
         );
-        let shader_defs = vec![ShaderDefVal::UInt(
+        let mut shader_defs = vec![ShaderDefVal::UInt(
             "SHADOW_SAMPLES".to_string(),
             key.samples,
         )];
-
-        let (shader, layout) = if key.baked {
-            (
+        let (shader, layout, blend, label) = match key.mode {
+            BoxShadowMode::Integrate => (
+                self.shader.clone(),
+                vec![self.view_layout.clone()],
+                Some(BlendState::ALPHA_BLENDING),
+                "box_shadow_pipeline",
+            ),
+            BoxShadowMode::Bake => {
+                shader_defs.push("SHADOW_BAKE".into());
+                (self.shader.clone(), vec![], None, "box_shadow_bake_pipeline")
+            }
+            BoxShadowMode::Baked => (
                 self.baked_shader.clone(),
                 vec![self.view_layout.clone(), self.baked_layout.clone()],
-            )
-        } else {
-            (self.shader.clone(), vec![self.view_layout.clone()])
+                Some(BlendState::ALPHA_BLENDING),
+                "box_shadow_baked_pipeline",
+            ),
         };
+
         RenderPipelineDescriptor {
             vertex: VertexState {
                 shader: shader.clone(),
@@ -204,20 +243,13 @@ impl SpecializedRenderPipeline for BoxShadowPipeline {
                 shader_defs,
                 targets: vec![Some(ColorTargetState {
                     format: key.target_format,
-                    blend: Some(BlendState::ALPHA_BLENDING),
+                    blend,
                     write_mask: ColorWrites::ALL,
                 })],
                 ..default()
             }),
             layout,
-            label: Some(
-                if key.baked {
-                    "box_shadow_baked_pipeline"
-                } else {
-                    "box_shadow_pipeline"
-                }
-                .into(),
-            ),
+            label: Some(label.into()),
             ..default()
         }
     }
@@ -236,8 +268,8 @@ pub struct ExtractedBoxShadow {
     pub size: Vec2,
     pub main_entity: MainEntity,
     pub render_entity: Entity,
-    /// Set while queueing when this shadow draws from its baked coverage.
-    pub baked: Option<BindGroup>,
+    /// Set while queueing when this shadow is drawn from its bake.
+    pub baked: Option<BakeKey>,
 }
 
 /// List of extracted shadows to be sorted and queued for rendering
@@ -353,7 +385,6 @@ pub fn queue_shadows(
     draw_functions: Res<DrawFunctions<TransparentUi>>,
 ) {
     let draw_function = draw_functions.read().id::<DrawBoxShadows>();
-    let baked_draw_function = draw_functions.read().id::<DrawBakedBoxShadows>();
     for (index, extracted_shadow) in extracted_box_shadows.box_shadows.iter_mut().enumerate() {
         let entity = extracted_shadow.render_entity;
         let Ok((default_camera_view, shadow_samples)) =
@@ -372,24 +403,39 @@ pub fn queue_shadows(
         };
 
         let samples = shadow_samples.copied().unwrap_or_default().0;
-        extracted_shadow.baked = baked_shadows.bind_group(&BakeKey::new(extracted_shadow, samples));
-        let baked = extracted_shadow.baked.is_some();
-        let pipeline = pipelines.specialize(
-            &pipeline_cache,
-            &box_shadow_pipeline,
-            BoxShadowPipelineKey {
-                target_format: view.target_format,
-                samples,
-                baked,
-            },
-        );
+        // A bake is drawn only on a node that is not scaled or rotated (its
+        // texels then line up with the screen's pixels) and once its pipeline
+        // is ready, so the shadow never blinks while it compiles.
+        let key = BakeKey::new(extracted_shadow, samples);
+        let baked = (extracted_shadow.transform.matrix2 == Mat2::IDENTITY
+            && baked_shadows.entries.get(&key).is_some_and(|e| e.bind_group.is_some()))
+        .then(|| {
+            pipelines.specialize(
+                &pipeline_cache,
+                &box_shadow_pipeline,
+                BoxShadowPipelineKey {
+                    target_format: view.target_format,
+                    samples: 0,
+                    mode: BoxShadowMode::Baked,
+                },
+            )
+        })
+        .filter(|id| pipeline_cache.get_render_pipeline(*id).is_some());
+        extracted_shadow.baked = baked.map(|_| key);
+        let pipeline = baked.unwrap_or_else(|| {
+            pipelines.specialize(
+                &pipeline_cache,
+                &box_shadow_pipeline,
+                BoxShadowPipelineKey {
+                    target_format: view.target_format,
+                    samples,
+                    mode: BoxShadowMode::Integrate,
+                },
+            )
+        });
 
         transparent_phase.add_transient(TransparentUi {
-            draw_function: if baked {
-                baked_draw_function
-            } else {
-                draw_function
-            },
+            draw_function,
             pipeline,
             entity: (entity, extracted_shadow.main_entity),
             sort_key: FloatOrd(extracted_shadow.stack_index as f32 + stack_z_offsets::BOX_SHADOW),
@@ -416,7 +462,6 @@ pub fn prepare_shadows(
 ) {
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
         let mut batches: Vec<(Entity, UiShadowsBatch)> = Vec::with_capacity(*previous_len);
-        let mut baked_binds: Vec<(Entity, BakedShadowBindGroup)> = Vec::new();
 
         ui_meta.vertices.clear();
         ui_meta.indices.clear();
@@ -532,14 +577,12 @@ pub fn prepare_shadows(
                     ui_meta.indices.push(indices_index + i as u32);
                 }
 
-                if let Some(bind_group) = box_shadow.baked.clone() {
-                    baked_binds.push((item.entity(), BakedShadowBindGroup(bind_group)));
-                }
                 batches.push((
                     item.entity(),
                     UiShadowsBatch {
                         range: vertices_index..vertices_index + 6,
                         camera: box_shadow.extracted_camera_entity,
+                        baked: box_shadow.baked,
                     },
                 ));
 
@@ -555,12 +598,16 @@ pub fn prepare_shadows(
         ui_meta.indices.write_buffer(&render_device, &render_queue);
         *previous_len = batches.len();
         commands.try_insert_batch(batches);
-        commands.try_insert_batch(baked_binds);
     }
     extracted_shadows.box_shadows.clear();
 }
 
-pub type DrawBoxShadows = (SetItemPipeline, SetBoxShadowViewBindGroup<0>, DrawBoxShadow);
+pub type DrawBoxShadows = (
+    SetItemPipeline,
+    SetBoxShadowViewBindGroup<0>,
+    SetBakedShadowBindGroup<1>,
+    DrawBoxShadow,
+);
 
 pub struct SetBoxShadowViewBindGroup<const I: usize>;
 impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetBoxShadowViewBindGroup<I> {
@@ -619,27 +666,32 @@ impl<P: PhaseItem> RenderCommand<P> for DrawBoxShadow {
 }
 
 // A box shadow's coverage depends only on its node's size, corner radii, blur
-// and `BoxShadowSamples`, never on its colour or position. A shape that stays
-// the same for a few frames is baked once, off the render thread, with the
-// same maths as `box_shadow.wgsl`, into a texture with one texel per physical
-// pixel of its quad; drawing it is then one texture lookup. Shapes that keep
-// changing (an animated blur or size) keep the per-pixel shader.
+// and `BoxShadowSamples`, never on its colour or position. Once a shape has
+// stayed the same for a few frames, this shader renders its coverage once into
+// a texture with one texel per physical pixel of its quad (`SHADOW_BAKE`), and
+// the shadow is drawn from that texture after that (`box_shadow_baked.wgsl`):
+// one texture lookup a pixel instead of the blur integral. Shapes that keep
+// changing, and shadows too sharp to bake, keep the per-pixel shader.
 
+/// The format coverage is baked into: filterable, and fine enough that the bake
+/// is indistinguishable from the per-pixel shader.
+pub const BAKE_FORMAT: TextureFormat = TextureFormat::R16Float;
 /// Frames a shape must be seen in a row before it is baked.
 const BAKE_AFTER_FRAMES: u32 = 3;
 /// Frames an unused bake is kept.
 const EVICT_AFTER_FRAMES: u64 = 600;
-/// The most texture memory bakes may hold; a shape that doesn't fit keeps the
-/// per-pixel shader.
+/// The most texture memory bakes may hold.
 const MAX_BAKED_BYTES: u64 = 4 << 20;
+/// Physical pixels of blur under which a shadow is not baked: its edge would
+/// fall between texels and show the texture's filtering.
+const MIN_BAKE_BLUR: f32 = 4.0;
 
 /// What a shadow's coverage depends on, bit for bit.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct BakeKey {
     size: [u32; 2],
     radius: [u32; 4],
     blur: u32,
-    bounds: [u32; 2],
     samples: u32,
 }
 
@@ -650,350 +702,199 @@ impl BakeKey {
             size: shadow.size.to_array().map(f32::to_bits),
             radius: radius.map(f32::to_bits),
             blur: shadow.blur_radius.to_bits(),
-            bounds: shadow.bounds.to_array().map(f32::to_bits),
             samples,
         }
     }
-}
-
-struct BakedCoverage {
-    width: u32,
-    height: u32,
-    texels: Vec<u16>,
 }
 
 #[derive(Default)]
 struct BakedEntry {
     seen: u32,
     last_frame: u64,
-    task: Option<bevy_tasks::Task<BakedCoverage>>,
-    /// Holds the baked texture alive through its view.
+    /// The bake's texture and sampler; it keeps the texture alive.
     bind_group: Option<BindGroup>,
     bytes: u64,
 }
 
-/// Baked shadow coverage by shape, in the render world.
+/// Baked shadow coverage by shape.
 #[derive(Resource, Default)]
 pub struct BakedBoxShadows {
     entries: HashMap<BakeKey, BakedEntry>,
     frame: u64,
-    sampler: Option<Sampler>,
 }
 
 impl BakedBoxShadows {
-    fn bind_group(&self, key: &BakeKey) -> Option<BindGroup> {
-        self.entries.get(key)?.bind_group.clone()
-    }
-
     fn bytes(&self) -> u64 {
         self.entries.values().map(|entry| entry.bytes).sum()
     }
 }
 
-/// The bind group of a shadow drawn from its baked coverage.
-#[derive(Component)]
-pub struct BakedShadowBindGroup(BindGroup);
-
-/// Starts a bake for each shape seen [`BAKE_AFTER_FRAMES`] frames in a row,
-/// uploads finished bakes, and drops the ones unused for
-/// [`EVICT_AFTER_FRAMES`].
+/// Bakes each shape seen [`BAKE_AFTER_FRAMES`] frames in a row, and drops
+/// candidates that changed and bakes unused for [`EVICT_AFTER_FRAMES`].
 pub fn bake_shadows(
     mut baked: ResMut<BakedBoxShadows>,
     extracted: Res<ExtractedBoxShadows>,
     samples: Query<Option<&BoxShadowSamples>, (With<UiCameraView>, With<ExtractedView>)>,
+    box_shadow_pipeline: Res<BoxShadowPipeline>,
+    mut pipelines: ResMut<SpecializedRenderPipelines<BoxShadowPipeline>>,
+    pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
-    pipeline_cache: Res<PipelineCache>,
-    box_shadow_pipeline: Res<BoxShadowPipeline>,
 ) {
     let baked = &mut *baked;
     baked.frame += 1;
     let frame = baked.frame;
-    let mut bytes = baked.bytes();
+    let mut stable = Vec::new();
     for shadow in &extracted.box_shadows {
-        let samples = samples
-            .get(shadow.extracted_camera_entity)
-            .ok()
-            .flatten()
-            .copied()
-            .unwrap_or_default()
-            .0;
-        let entry = baked
-            .entries
-            .entry(BakeKey::new(shadow, samples))
-            .or_default();
-        if entry.last_frame != frame {
-            entry.seen = if entry.last_frame + 1 == frame {
-                entry.seen + 1
-            } else {
-                1
-            };
-            entry.last_frame = frame;
-        }
-        let (width, height) = bake_extent(shadow.bounds);
-        let bake_bytes = u64::from(width) * u64::from(height) * 2;
-        if entry.bytes > 0 || entry.seen < BAKE_AFTER_FRAMES || bytes + bake_bytes > MAX_BAKED_BYTES {
-            continue;
-        }
-        // Reserved now, so bakes still running count against the cap.
-        entry.bytes = bake_bytes;
-        bytes += bake_bytes;
-        let (size, radius, blur, bounds) = (
-            shadow.size,
-            shadow.radius.into(),
-            shadow.blur_radius,
-            shadow.bounds,
-        );
-        entry.task = Some(
-            bevy_tasks::AsyncComputeTaskPool::get()
-                .spawn(async move { bake_coverage(size, radius, blur, bounds, samples) }),
-        );
-    }
-
-    for entry in baked.entries.values_mut() {
-        let Some(task) = entry.task.take_if(|task| task.is_finished()) else {
+        let Ok(samples) = samples.get(shadow.extracted_camera_entity) else {
             continue;
         };
-        let coverage = bevy_tasks::block_on(task);
-        let texture = render_device.create_texture_with_data(
-            &render_queue,
-            &TextureDescriptor {
-                label: Some("box_shadow_baked_texture"),
-                size: Extent3d {
-                    width: coverage.width,
-                    height: coverage.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R16Float,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
+        let key = BakeKey::new(shadow, samples.copied().unwrap_or_default().0);
+        let entry = baked.entries.entry(key).or_default();
+        if entry.last_frame == frame {
+            continue;
+        }
+        entry.seen = if entry.last_frame + 1 == frame {
+            entry.seen + 1
+        } else {
+            1
+        };
+        entry.last_frame = frame;
+        if entry.bind_group.is_none()
+            && entry.seen >= BAKE_AFTER_FRAMES
+            && shadow.blur_radius >= MIN_BAKE_BLUR
+        {
+            stable.push((key, shadow));
+        }
+    }
+    baked.entries.retain(|_, entry| {
+        entry.last_frame == frame
+            || (entry.bind_group.is_some() && entry.last_frame + EVICT_AFTER_FRAMES >= frame)
+    });
+    if stable.is_empty() || !box_shadow_pipeline.can_bake {
+        return;
+    }
+
+    let max_dimension = render_device.limits().max_texture_dimension_2d;
+    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("box_shadow_bake"),
+    });
+    let mut baked_any = false;
+    for (key, shadow) in stable {
+        let pipeline_id = pipelines.specialize(
+            &pipeline_cache,
+            &box_shadow_pipeline,
+            BoxShadowPipelineKey {
+                target_format: BAKE_FORMAT,
+                samples: key.samples,
+                mode: BoxShadowMode::Bake,
             },
-            TextureDataOrder::LayerMajor,
-            bytemuck::cast_slice(&coverage.texels),
         );
-        let view = texture.create_view(&TextureViewDescriptor::default());
-        let sampler = baked.sampler.get_or_insert_with(|| {
-            render_device.create_sampler(&SamplerDescriptor {
-                label: Some("box_shadow_baked_sampler"),
-                mag_filter: FilterMode::Linear,
-                min_filter: FilterMode::Linear,
-                ..default()
-            })
+        let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_id) else {
+            continue;
+        };
+        let size = Extent3d {
+            width: (shadow.bounds.x.ceil() as u32).max(1),
+            height: (shadow.bounds.y.ceil() as u32).max(1),
+            depth_or_array_layers: 1,
+        };
+        if size.width > max_dimension || size.height > max_dimension {
+            continue;
+        }
+        let bytes = u64::from(size.width) * u64::from(size.height) * 2;
+        if baked.bytes() + bytes > MAX_BAKED_BYTES {
+            // Make room by dropping the bakes not drawn this frame.
+            baked.entries.retain(|_, entry| entry.last_frame == frame);
+            if baked.bytes() + bytes > MAX_BAKED_BYTES {
+                continue;
+            }
+        }
+
+        let texture = render_device.create_texture(&TextureDescriptor {
+            label: Some("box_shadow_baked_texture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: BAKE_FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
         });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        // One quad over the whole texture; `SHADOW_BAKE` places it by its uvs.
+        let vertices = [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]].map(|uvs| {
+            BoxShadowVertex {
+                position: [0.; 3],
+                uvs,
+                vertex_color: [1.; 4],
+                size: shadow.size.into(),
+                radius: shadow.radius.into(),
+                blur: shadow.blur_radius,
+                bounds: shadow.bounds.into(),
+            }
+        });
+        let vertex_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("box_shadow_bake_vertices"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: BufferUsages::VERTEX,
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("box_shadow_bake_pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Default::default()),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(0, *vertex_buffer.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        let entry = baked.entries.entry(key).or_default();
         entry.bind_group = Some(render_device.create_bind_group(
             "box_shadow_baked_bind_group",
             &pipeline_cache.get_bind_group_layout(&box_shadow_pipeline.baked_layout),
-            &BindGroupEntries::sequential((&view, &*sampler)),
+            &BindGroupEntries::sequential((&view, &box_shadow_pipeline.baked_sampler)),
         ));
+        entry.bytes = bytes;
+        baked_any = true;
     }
-
-    baked
-        .entries
-        .retain(|_, entry| entry.last_frame + EVICT_AFTER_FRAMES >= frame);
-}
-
-/// The baked texture's size: one texel per physical pixel of the quad.
-fn bake_extent(bounds: Vec2) -> (u32, u32) {
-    (
-        (bounds.x.ceil() as u32).max(1),
-        (bounds.y.ceil() as u32).max(1),
-    )
-}
-
-/// The shadow's coverage at each texel centre of a [`bake_extent`] grid laid
-/// over its quad, computed as `box_shadow.wgsl` computes it per pixel.
-fn bake_coverage(
-    size: Vec2,
-    radius: [f32; 4],
-    blur: f32,
-    bounds: Vec2,
-    samples: u32,
-) -> BakedCoverage {
-    let (width, height) = bake_extent(bounds);
-    let mut texels = vec![0u16; (width * height) as usize];
-    let blur = blur.max(0.01);
-    let half_size = 0.5 * size;
-    // With equal corners the coverage is symmetric in x and y: bake a quadrant.
-    let symmetric = radius.iter().all(|r| *r == radius[0]);
-    let (columns, rows) = if symmetric {
-        (width.div_ceil(2), height.div_ceil(2))
-    } else {
-        (width, height)
-    };
-    for j in 0..rows {
-        let v = (j as f32 + 0.5) / height as f32;
-        for i in 0..columns {
-            let u = (i as f32 + 0.5) / width as f32;
-            let point = (vec2(u, v) - 0.5) * bounds;
-            let texel =
-                half::f16::from_f32(rounded_box_shadow(half_size, point, blur, radius, samples))
-                    .to_bits();
-            texels[(j * width + i) as usize] = texel;
-            if symmetric {
-                let (mirror_i, mirror_j) = (width - 1 - i, height - 1 - j);
-                texels[(j * width + mirror_i) as usize] = texel;
-                texels[(mirror_j * width + i) as usize] = texel;
-                texels[(mirror_j * width + mirror_i) as usize] = texel;
-            }
-        }
-    }
-    BakedCoverage {
-        width,
-        height,
-        texels,
+    if baked_any {
+        render_queue.submit([encoder.finish()]);
     }
 }
-
-/// WGSL's `sign`: 0 at 0.
-fn wgsl_sign(v: f32) -> f32 {
-    if v > 0.0 {
-        1.0
-    } else if v < 0.0 {
-        -1.0
-    } else {
-        0.0
-    }
-}
-
-/// `erf` in `box_shadow.wgsl`.
-fn erf(v: f32) -> f32 {
-    let s = wgsl_sign(v);
-    let a = v.abs();
-    let mut result = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
-    result *= result;
-    s - s / (result * result)
-}
-
-/// `gaussian` in `box_shadow.wgsl`.
-fn gaussian(x: f32, sigma: f32) -> f32 {
-    (-(x * x) / (2. * sigma * sigma)).exp() / ((2. * core::f32::consts::PI).sqrt() * sigma)
-}
-
-/// `selectCorner` in `box_shadow.wgsl`: top left, top right, bottom right,
-/// bottom left.
-fn select_corner(p: Vec2, corners: [f32; 4]) -> f32 {
-    match (p.x >= 0.0, p.y >= 0.0) {
-        (false, false) => corners[0],
-        (true, false) => corners[1],
-        (true, true) => corners[2],
-        (false, true) => corners[3],
-    }
-}
-
-/// `horizontalRoundedBoxShadow` in `box_shadow.wgsl`.
-fn horizontal_rounded_box_shadow(x: f32, y: f32, blur: f32, corner: f32, half_size: Vec2) -> f32 {
-    let d = (half_size.y - corner - y.abs()).min(0.);
-    let c = half_size.x - corner + (corner * corner - d * d).max(0.).sqrt();
-    let k = 0.5f32.sqrt() / blur;
-    let low = 0.5 + 0.5 * erf((x - c) * k);
-    let high = 0.5 + 0.5 * erf((x + c) * k);
-    high - low
-}
-
-/// `roundedBoxShadow` in `box_shadow.wgsl`, for a box centred on the origin.
-fn rounded_box_shadow(half_size: Vec2, p: Vec2, blur: f32, corners: [f32; 4], samples: u32) -> f32 {
-    let low = p.y - half_size.y;
-    let high = p.y + half_size.y;
-    let start = (-3. * blur).max(low).min(high);
-    let end = (3. * blur).max(low).min(high);
-    let step = (end - start) / samples as f32;
-    let mut y = start + step * 0.5;
-    let mut value = 0.0;
-    for _ in 0..samples {
-        let corner = select_corner(p, corners);
-        value += horizontal_rounded_box_shadow(p.x, p.y - y, blur, corner, half_size)
-            * gaussian(y, blur)
-            * step;
-        y += step;
-    }
-    value
-}
-
-pub type DrawBakedBoxShadows = (
-    SetItemPipeline,
-    SetBoxShadowViewBindGroup<0>,
-    SetBakedShadowBindGroup<1>,
-    DrawBoxShadow,
-);
 
 pub struct SetBakedShadowBindGroup<const I: usize>;
 impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetBakedShadowBindGroup<I> {
-    type Param = ();
+    type Param = SRes<BakedBoxShadows>;
     type ViewQuery = ();
-    type ItemQuery = Read<BakedShadowBindGroup>;
+    type ItemQuery = Read<UiShadowsBatch>;
 
     fn render<'w>(
         _item: &P,
         _view: (),
-        bind_group: Option<&'w BakedShadowBindGroup>,
-        _param: SystemParamItem<'w, '_, Self::Param>,
+        batch: Option<&'w UiShadowsBatch>,
+        baked: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some(bind_group) = bind_group else {
+        let Some(key) = batch.and_then(|batch| batch.baked) else {
+            return RenderCommandResult::Success;
+        };
+        let Some(bind_group) = baked
+            .into_inner()
+            .entries
+            .get(&key)
+            .and_then(|entry| entry.bind_group.as_ref())
+        else {
             return RenderCommandResult::Skip;
         };
-        pass.set_bind_group(I, &bind_group.0, &[]);
+        pass.set_bind_group(I, bind_group, &[]);
         RenderCommandResult::Success
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn f16_to_f32(h: u16) -> f32 {
-        half::f16::from_bits(h).to_f32()
-    }
-
-    /// The HUD pill shadow at 2x: a 316x56 node, corners 6, blur 20.
-    fn pill() -> (Vec2, [f32; 4], f32, Vec2) {
-        let size = vec2(316., 56.);
-        (size, [6.; 4], 20., size + 6. * 20.)
-    }
-
-    #[test]
-    fn bake_matches_the_shader_maths_at_each_texel() {
-        let (size, radius, blur, bounds) = pill();
-        let baked = bake_coverage(size, radius, blur, bounds, 4);
-        assert_eq!((baked.width, baked.height), (436, 176));
-        for (i, j) in [(0, 0), (60, 88), (218, 88), (218, 30), (435, 175), (100, 20)] {
-            let point = (vec2(
-                (i as f32 + 0.5) / baked.width as f32,
-                (j as f32 + 0.5) / baked.height as f32,
-            ) - 0.5)
-                * bounds;
-            let expected = rounded_box_shadow(0.5 * size, point, blur, radius, 4);
-            let texel = f16_to_f32(baked.texels[(j * baked.width + i) as usize]);
-            assert!((texel - expected).abs() <= 1e-3, "({i}, {j}): {texel} vs {expected}");
-        }
-    }
-
-    #[test]
-    fn quadrant_bake_matches_a_full_bake() {
-        let (size, radius, blur, bounds) = pill();
-        let quadrant = bake_coverage(size, radius, blur, bounds, 4);
-        // Unequal corners take the full path; a radius differing in the last
-        // bit leaves the coverage the same to half precision.
-        let nudged = f32::from_bits(radius[3].to_bits() + 1);
-        let full = bake_coverage(size, [6., 6., 6., nudged], blur, bounds, 4);
-        let differing = quadrant
-            .texels
-            .iter()
-            .zip(&full.texels)
-            .filter(|(a, b)| f16_to_f32(**a) - f16_to_f32(**b) > 1e-3)
-            .count();
-        assert_eq!(differing, 0);
-    }
-
-    #[test]
-    fn coverage_is_full_inside_and_empty_far_outside() {
-        let half_size = vec2(200., 100.);
-        let inside = rounded_box_shadow(half_size, Vec2::ZERO, 10., [6.; 4], 4);
-        let outside = rounded_box_shadow(half_size, vec2(260., 0.), 10., [6.; 4], 4);
-        assert!(inside > 0.99, "{inside}");
-        assert!(outside < 1e-3, "{outside}");
     }
 }

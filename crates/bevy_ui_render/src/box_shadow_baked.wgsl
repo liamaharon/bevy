@@ -1,7 +1,7 @@
 #import bevy_render::view::View;
 
-// A box shadow drawn from its coverage, baked once per shape by
-// `bake_shadows` in box_shadow.rs with the maths of box_shadow.wgsl.
+// A box shadow drawn from its coverage, baked once per shape by box_shadow.wgsl
+// (`SHADOW_BAKE`); see `bake_shadows` in box_shadow.rs.
 
 @group(0) @binding(0) var<uniform> view: View;
 @group(1) @binding(0) var shadow_texture: texture_2d<f32>;
