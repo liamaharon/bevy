@@ -403,11 +403,10 @@ pub fn queue_shadows(
         };
 
         let samples = shadow_samples.copied().unwrap_or_default().0;
-        // A bake is drawn only on a node that is not scaled or rotated (its
-        // texels then line up with the screen's pixels) and once its pipeline
-        // is ready, so the shadow never blinks while it compiles.
+        // A shadow draws from its bake once the baked pipeline is ready, so it
+        // never blinks while that compiles (`bakeable` has the other rules).
         let key = BakeKey::new(extracted_shadow, samples);
-        let baked = (extracted_shadow.transform.matrix2 == Mat2::IDENTITY
+        let baked = (bakeable(extracted_shadow)
             && baked_shadows.entries.get(&key).is_some_and(|e| e.bind_group.is_some()))
         .then(|| {
             pipelines.specialize(
@@ -678,13 +677,22 @@ impl<P: PhaseItem> RenderCommand<P> for DrawBoxShadow {
 pub const BAKE_FORMAT: TextureFormat = TextureFormat::R16Float;
 /// Frames a shape must be seen in a row before it is baked.
 const BAKE_AFTER_FRAMES: u32 = 3;
-/// Frames an unused bake is kept.
-const EVICT_AFTER_FRAMES: u64 = 600;
 /// The most texture memory bakes may hold.
 const MAX_BAKED_BYTES: u64 = 4 << 20;
-/// Physical pixels of blur under which a shadow is not baked: its edge would
-/// fall between texels and show the texture's filtering.
+/// Physical pixels of blur under which a shadow is not baked.
 const MIN_BAKE_BLUR: f32 = 4.0;
+
+/// Whether a shadow may draw from a bake and look the same: the texture is
+/// sampled between texels wherever the quad sits off the pixel grid, which
+/// only stays within a level of the per-pixel shader on an unscaled,
+/// unrotated node whose edge is soft (enough blur) and has no seam (equal
+/// corners: the shader picks a corner by quadrant).
+fn bakeable(shadow: &ExtractedBoxShadow) -> bool {
+    let radius: [f32; 4] = shadow.radius.into();
+    shadow.transform.matrix2 == Mat2::IDENTITY
+        && shadow.blur_radius >= MIN_BAKE_BLUR
+        && radius.iter().all(|r| *r == radius[0])
+}
 
 /// What a shadow's coverage depends on, bit for bit.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -729,8 +737,8 @@ impl BakedBoxShadows {
     }
 }
 
-/// Bakes each shape seen [`BAKE_AFTER_FRAMES`] frames in a row, and drops
-/// candidates that changed and bakes unused for [`EVICT_AFTER_FRAMES`].
+/// Bakes each [`bakeable`] shape seen [`BAKE_AFTER_FRAMES`] frames in a row,
+/// and drops every shape, baked or not, that wasn't drawn this frame.
 pub fn bake_shadows(
     mut baked: ResMut<BakedBoxShadows>,
     extracted: Res<ExtractedBoxShadows>,
@@ -741,6 +749,9 @@ pub fn bake_shadows(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
 ) {
+    if !box_shadow_pipeline.can_bake {
+        return;
+    }
     let baked = &mut *baked;
     baked.frame += 1;
     let frame = baked.frame;
@@ -749,6 +760,9 @@ pub fn bake_shadows(
         let Ok(samples) = samples.get(shadow.extracted_camera_entity) else {
             continue;
         };
+        if !bakeable(shadow) {
+            continue;
+        }
         let key = BakeKey::new(shadow, samples.copied().unwrap_or_default().0);
         let entry = baked.entries.entry(key).or_default();
         if entry.last_frame == frame {
@@ -760,18 +774,12 @@ pub fn bake_shadows(
             1
         };
         entry.last_frame = frame;
-        if entry.bind_group.is_none()
-            && entry.seen >= BAKE_AFTER_FRAMES
-            && shadow.blur_radius >= MIN_BAKE_BLUR
-        {
+        if entry.bind_group.is_none() && entry.seen >= BAKE_AFTER_FRAMES {
             stable.push((key, shadow));
         }
     }
-    baked.entries.retain(|_, entry| {
-        entry.last_frame == frame
-            || (entry.bind_group.is_some() && entry.last_frame + EVICT_AFTER_FRAMES >= frame)
-    });
-    if stable.is_empty() || !box_shadow_pipeline.can_bake {
+    baked.entries.retain(|_, entry| entry.last_frame == frame);
+    if stable.is_empty() {
         return;
     }
 
@@ -803,11 +811,7 @@ pub fn bake_shadows(
         }
         let bytes = u64::from(size.width) * u64::from(size.height) * 2;
         if baked.bytes() + bytes > MAX_BAKED_BYTES {
-            // Make room by dropping the bakes not drawn this frame.
-            baked.entries.retain(|_, entry| entry.last_frame == frame);
-            if baked.bytes() + bytes > MAX_BAKED_BYTES {
-                continue;
-            }
+            continue;
         }
 
         let texture = render_device.create_texture(&TextureDescriptor {

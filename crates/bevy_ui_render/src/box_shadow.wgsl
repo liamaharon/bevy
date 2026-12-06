@@ -1,10 +1,14 @@
+#ifndef SHADOW_BAKE
 #import bevy_render::view::View;
+#endif
 #import bevy_render::globals::Globals;
 
 const PI: f32 = 3.14159265358979323846;
 const SAMPLES: i32 = #SHADOW_SAMPLES;
 
+#ifndef SHADOW_BAKE
 @group(0) @binding(0) var<uniform> view: View;
+#endif
 
 struct BoxShadowVertexOutput {
     @builtin(position) position: vec4<f32>,
