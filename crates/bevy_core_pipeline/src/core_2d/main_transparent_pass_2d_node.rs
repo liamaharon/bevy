@@ -45,19 +45,45 @@ pub fn main_transparent_pass_2d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let color_attachments = [Some(target.get_color_attachment())];
-    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Discard));
+    // PROBE: the transparent phase in passes of at most PROBE_DRAWS draws, depth kept between them.
+    const PROBE_DRAWS: usize = 12;
+    let lens: Vec<usize> = transparent_phase
+        .items
+        .values()
+        .map(|item| bevy_render::render_phase::PhaseItem::batch_range(item).len())
+        .collect();
+    let mut ranges = Vec::new();
+    let (mut start, mut draws, mut index) = (0, 0, 0);
+    while index < lens.len() {
+        if lens[index] == 0 {
+            index += 1;
+            continue;
+        }
+        if draws == PROBE_DRAWS {
+            ranges.push(start..index);
+            start = index;
+            draws = 0;
+        }
+        draws += 1;
+        index = (index + lens[index]).min(lens.len());
+    }
+    ranges.push(start..lens.len());
+    let last = ranges.len() - 1;
 
-    {
+    for (pass, range) in ranges.into_iter().enumerate() {
+        let color_attachments = [Some(target.get_color_attachment())];
+        let store = if pass == last { StoreOp::Discard } else { StoreOp::Store };
+        let depth_stencil_attachment = Some(depth.get_attachment(store));
+        let label = if pass == 0 { "main_transparent_pass_2d" } else { "main_transparent_pass_2d_continued" };
         let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("main_transparent_pass_2d"),
+            label: Some(label),
             color_attachments: &color_attachments,
             depth_stencil_attachment,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let pass_span = diagnostics.pass_span(&mut render_pass, "main_transparent_pass_2d");
+        let pass_span = diagnostics.pass_span(&mut render_pass, label);
 
         if let Some(viewport) = camera.viewport.as_ref() {
             render_pass.set_camera_viewport(viewport);
@@ -69,25 +95,25 @@ pub fn main_transparent_pass_2d(
             render_pass.set_scissor_rect(x, y, width, height);
         }
 
-        if let Some(phase) = opaque_phases.get(&extracted_view.retained_view_entity)
-            && !phase.is_empty()
-            && let Err(err) = phase.render(&mut render_pass, world, view_entity)
-        {
-            error!("Error encountered while rendering the 2d opaque phase {err:?}");
-        }
-        if let Some(phase) = alpha_mask_phases.get(&extracted_view.retained_view_entity)
-            && !phase.is_empty()
-            && let Err(err) = phase.render(&mut render_pass, world, view_entity)
-        {
-            error!("Error encountered while rendering the 2d alpha mask phase {err:?}");
+        if pass == 0 {
+            if let Some(phase) = opaque_phases.get(&extracted_view.retained_view_entity)
+                && !phase.is_empty()
+                && let Err(err) = phase.render(&mut render_pass, world, view_entity)
+            {
+                error!("Error encountered while rendering the 2d opaque phase {err:?}");
+            }
+            if let Some(phase) = alpha_mask_phases.get(&extracted_view.retained_view_entity)
+                && !phase.is_empty()
+                && let Err(err) = phase.render(&mut render_pass, world, view_entity)
+            {
+                error!("Error encountered while rendering the 2d alpha mask phase {err:?}");
+            }
         }
 
-        if !transparent_phase.items.is_empty() {
-            #[cfg(feature = "trace")]
-            let _transparent_span = info_span!("transparent_main_pass_2d").entered();
-            if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {
-                error!("Error encountered while rendering the transparent 2D phase {err:?}");
-            }
+        if !transparent_phase.items.is_empty()
+            && let Err(err) = transparent_phase.render_range(&mut render_pass, world, view_entity, range)
+        {
+            error!("Error encountered while rendering the transparent 2D phase {err:?}");
         }
 
         pass_span.end(&mut render_pass);
