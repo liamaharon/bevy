@@ -44,7 +44,7 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_ecs::system::SystemParam;
 use bevy_image::{prelude::*, TRANSPARENT_IMAGE_HANDLE};
-use bevy_math::{Affine2, FloatOrd, Mat4, Rect, UVec4, Vec2};
+use bevy_math::{Affine2, FloatOrd, Mat2, Mat4, Rect, UVec4, Vec2};
 use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
@@ -677,6 +677,29 @@ pub fn extract_uinode_borders(
                 }
                 completed_flags |= border_flags;
 
+                if border_flags == shader_flags::BORDER_ALL
+                    && let Some(sides) = square_frame_sides(
+                        transform.into(),
+                        computed_node.size(),
+                        computed_node.border(),
+                        computed_node.border_radius(),
+                    )
+                {
+                    for (centre, size) in sides {
+                        extracted_uinodes.uinodes.push(plain_frame_side(
+                            &mut commands,
+                            stack_index.0,
+                            maybe_clip,
+                            extracted_camera_entity,
+                            entity,
+                            color,
+                            centre,
+                            size,
+                        ));
+                    }
+                    continue;
+                }
+
                 extracted_uinodes.uinodes.push(ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::BORDER,
                     image,
@@ -709,6 +732,26 @@ pub fn extract_uinode_borders(
         if let Some(outline) = maybe_outline.filter(|outline| !outline.color.is_fully_transparent())
         {
             let outline_size = computed_node.outlined_node_size();
+            if let Some(sides) = square_frame_sides(
+                transform.into(),
+                outline_size,
+                BorderRect::all(computed_node.outline_width()),
+                computed_node.outline_radius(),
+            ) {
+                for (centre, size) in sides {
+                    extracted_uinodes.uinodes.push(plain_frame_side(
+                        &mut commands,
+                        stack_index.0,
+                        maybe_clip,
+                        extracted_camera_entity,
+                        entity,
+                        outline.color.into(),
+                        centre,
+                        size,
+                    ));
+                }
+                continue;
+            }
             extracted_uinodes.uinodes.push(ExtractedUiNode {
                 z_order: stack_index.0 as f32 + stack_z_offsets::BORDER,
                 render_entity: commands.spawn(TemporaryRenderEntity).id(),
@@ -732,6 +775,86 @@ pub fn extract_uinode_borders(
                 main_entity: entity.into(),
             });
         }
+    }
+}
+
+/// The sides of a square, single-colour frame as up to four rectangles (centre and size, in
+/// the target's pixels), to draw as plain quads instead of one quad the size of the node
+/// shaded by the border path. Only for an unrotated frame whose every edge lands on a pixel
+/// boundary: there the border shader covers each pixel fully or not at all, as the quads do.
+fn square_frame_sides(
+    transform: Affine2,
+    size: Vec2,
+    border: BorderRect,
+    radius: ResolvedBorderRadius,
+) -> Option<impl Iterator<Item = (Vec2, Vec2)>> {
+    let on_pixel = |v: Vec2| (v - v.round()).abs().max_element() < 1.0e-3;
+    let (left, top) = (border.min_inset.x, border.min_inset.y);
+    let (right, bottom) = (border.max_inset.x, border.max_inset.y);
+    let min = transform.translation - 0.5 * size;
+    if radius != ResolvedBorderRadius::ZERO
+        || transform.matrix2 != Mat2::IDENTITY
+        || !on_pixel(min)
+        || !on_pixel(size)
+        || !on_pixel(border.min_inset)
+        || !on_pixel(border.max_inset)
+        || border.min_inset.min(border.max_inset).cmplt(Vec2::ZERO).any()
+        || left + right > size.x
+        || top + bottom > size.y
+    {
+        return None;
+    }
+    let middle = size.y - top - bottom;
+    let sides = [
+        (Vec2::new(0., 0.), Vec2::new(size.x, top)),
+        (Vec2::new(0., size.y - bottom), Vec2::new(size.x, bottom)),
+        (Vec2::new(0., top), Vec2::new(left, middle)),
+        (Vec2::new(size.x - right, top), Vec2::new(right, middle)),
+    ];
+    Some(
+        sides
+            .into_iter()
+            .filter(|(_, side)| side.cmpgt(Vec2::ZERO).all())
+            .map(move |(offset, side)| (min + offset + 0.5 * side, side)),
+    )
+}
+
+/// One side of a square frame, as a plain untextured quad.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "everything an extracted node carries"
+)]
+fn plain_frame_side(
+    commands: &mut Commands,
+    stack_index: u32,
+    clip: Option<&CalculatedClip>,
+    extracted_camera_entity: Entity,
+    entity: Entity,
+    color: LinearRgba,
+    centre: Vec2,
+    size: Vec2,
+) -> ExtractedUiNode {
+    ExtractedUiNode {
+        z_order: stack_index as f32 + stack_z_offsets::BORDER,
+        render_entity: commands.spawn(TemporaryRenderEntity).id(),
+        image: AssetId::<Image>::default(),
+        clip: clip.map(|clip| clip.clip),
+        extracted_camera_entity,
+        transform: Affine2::from_translation(centre),
+        item: ExtractedUiItem::Node {
+            color,
+            rect: Rect {
+                min: Vec2::ZERO,
+                max: size,
+            },
+            atlas_scaling: None,
+            flip_x: false,
+            flip_y: false,
+            border: BorderRect::ZERO,
+            border_radius: ResolvedBorderRadius::ZERO,
+            node_type: NodeType::Rect,
+        },
+        main_entity: entity.into(),
     }
 }
 
@@ -1995,4 +2118,71 @@ pub fn prepare_uinodes(
         commands.try_insert_batch(batches);
     }
     extracted_uinodes.clear();
+}
+
+#[cfg(test)]
+mod square_frame_tests {
+    use super::*;
+
+    fn border(l: f32, t: f32, r: f32, b: f32) -> BorderRect {
+        BorderRect {
+            min_inset: Vec2::new(l, t),
+            max_inset: Vec2::new(r, b),
+        }
+    }
+
+    #[test]
+    fn a_square_frame_is_its_sides_and_nothing_else() {
+        let size = Vec2::new(40., 20.);
+        let transform = Affine2::from_translation(Vec2::new(120., 60.));
+        let sides: Vec<_> = square_frame_sides(
+            transform,
+            size,
+            border(2., 3., 4., 1.),
+            ResolvedBorderRadius::ZERO,
+        )
+        .unwrap()
+        .collect();
+        // Each pixel of the node is covered once if it lies in the border band, else not.
+        let min = transform.translation - size / 2.;
+        for y in 0..20 {
+            for x in 0..40 {
+                let p = min + Vec2::new(x as f32, y as f32) + 0.5;
+                let hits = sides
+                    .iter()
+                    .filter(|(c, s)| (p - *c).abs().cmplt(*s / 2.).all())
+                    .count();
+                let in_band = !(2..36).contains(&x) || !(3..19).contains(&y);
+                assert_eq!(hits, usize::from(in_band), "pixel {x},{y}");
+            }
+        }
+        // A side of width zero draws nothing.
+        let none_left = square_frame_sides(
+            transform,
+            size,
+            border(0., 1., 1., 1.),
+            ResolvedBorderRadius::ZERO,
+        )
+        .unwrap()
+        .count();
+        assert_eq!(none_left, 3);
+    }
+
+    #[test]
+    fn rounded_rotated_or_fractional_frames_keep_the_border_shader() {
+        let size = Vec2::new(40., 20.);
+        let at = Affine2::from_translation(Vec2::new(120., 60.));
+        let b = border(1., 1., 1., 1.);
+        let round = ResolvedBorderRadius {
+            top_left: 4.,
+            ..ResolvedBorderRadius::ZERO
+        };
+        assert!(square_frame_sides(at, size, b, round).is_none());
+        let half = Affine2::from_translation(Vec2::new(120.5, 60.));
+        assert!(square_frame_sides(half, size, b, ResolvedBorderRadius::ZERO).is_none());
+        let thin = border(1.5, 1., 1., 1.);
+        assert!(square_frame_sides(at, size, thin, ResolvedBorderRadius::ZERO).is_none());
+        let turned = at * Affine2::from_angle(0.3);
+        assert!(square_frame_sides(turned, size, b, ResolvedBorderRadius::ZERO).is_none());
+    }
 }
