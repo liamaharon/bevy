@@ -11,7 +11,7 @@ use bevy_ecs::{
     },
 };
 use bevy_image::prelude::*;
-use bevy_math::{Affine2, FloatOrd, Rect, Vec2};
+use bevy_math::{Affine2, FloatOrd, Mat2, Rect, Vec2};
 use bevy_mesh::VertexBufferLayout;
 use bevy_platform::collections::HashMap;
 use bevy_render::{
@@ -301,13 +301,20 @@ pub fn extract_ui_texture_slices(
             })
         });
         if let Some(region) = region
-            && let Some(quads) = slice_quads(
+            && let Some(mut quads) = slice_quads(
                 region,
                 visual_box.size(),
                 uinode.inverse_scale_factor,
                 &image_scale_mode,
             )
         {
+            if node_transform.matrix2 == Mat2::IDENTITY {
+                seal_seams(
+                    &mut quads,
+                    node_transform.translation - 0.5 * visual_box.size(),
+                    visual_box.size(),
+                );
+            }
             let size = visual_box.size();
             for (target, texture) in quads {
                 let quad_size = target.size() * size;
@@ -797,6 +804,41 @@ const MAX_SLICE_QUADS: usize = 256;
 /// One run of an axis: the node's span and the region's span it samples, both normalized.
 type AxisSpan = (f32, f32, f32, f32);
 
+/// Moves every seam between quads that lies on a pixel centre a fiftieth of a pixel back, on
+/// both quads, each keeping its own UV mapping. Two quads work out a shared edge through
+/// different float sums, so at a pixel centre one rounding can leave that pixel to neither
+/// quad and another to both; moved off it, the pixel goes to the later quad, as the slice
+/// shader gives a pixel centred on a dividing line to the band after it. `origin` and `size`
+/// are the node's top left and size in the target's pixels.
+fn seal_seams(quads: &mut [(Rect, Rect)], origin: Vec2, size: Vec2) {
+    let moved = |t: f32, origin: f32, size: f32| -> f32 {
+        if t <= 0.0 || t >= 1.0 {
+            return t;
+        }
+        let x = origin + t * size;
+        if (x - x.floor() - 0.5).abs() < 0.01 {
+            t - 0.02 / size
+        } else {
+            t
+        }
+    };
+    for (target, texture) in quads.iter_mut() {
+        let slope = texture.size() / target.size();
+        let min = Vec2::new(
+            moved(target.min.x, origin.x, size.x),
+            moved(target.min.y, origin.y, size.y),
+        );
+        let max = Vec2::new(
+            moved(target.max.x, origin.x, size.x),
+            moved(target.max.y, origin.y, size.y),
+        );
+        texture.min += (min - target.min) * slope;
+        texture.max += (max - target.max) * slope;
+        target.min = min;
+        target.max = max;
+    }
+}
+
 /// The spans one band of an axis cuts into: a single span, or one per repeat when the band
 /// tiles, the last cut short where the node ends. `None` past [`MAX_SLICE_QUADS`] or when a
 /// span would sample no texels.
@@ -1083,6 +1125,45 @@ mod tests {
                     max_corner_scale: 1.,
                 }),
             );
+        }
+    }
+
+    #[test]
+    fn a_seam_on_a_pixel_centre_moves_off_it_on_both_sides() {
+        let mode = SpriteImageMode::Sliced(TextureSlicer {
+            border: BorderRect {
+                min_inset: Vec2::new(10.5, 4.),
+                max_inset: Vec2::new(10., 4.),
+            },
+            center_scale_mode: SliceScaleMode::Stretch,
+            sides_scale_mode: SliceScaleMode::Stretch,
+            max_corner_scale: 1.,
+        });
+        let region = Rect::new(0., 0., 48., 32.);
+        let size = Vec2::new(100., 40.);
+        let mut quads = slice_quads(region, size, 1., &mode).unwrap();
+        let before = quads.clone();
+        seal_seams(&mut quads, Vec2::new(20., 30.), size);
+        // The seam at 30.5 px moves back on both sides; the rest stay.
+        let edges = |q: &[(Rect, Rect)]| {
+            let mut e: Vec<f32> = q
+                .iter()
+                .flat_map(|(t, _)| [t.min.x, t.max.x])
+                .map(|t| 20. + t * size.x)
+                .collect();
+            e.sort_by(f32::total_cmp);
+            e.dedup();
+            e
+        };
+        assert_eq!(edges(&before), vec![20., 30.5, 110., 120.]);
+        let after = edges(&quads);
+        assert!((after[1] - 30.48).abs() < 1.0e-3, "{after:?}");
+        assert_eq!((after[0], after[2], after[3]), (20., 110., 120.));
+        // Each quad keeps its mapping: the left corner's UV per pixel is unchanged.
+        for ((t0, x0), (t1, x1)) in before.iter().zip(&quads) {
+            let a = x0.size() / t0.size();
+            let b = x1.size() / t1.size();
+            assert!((a - b).abs().max_element() < 1.0e-4);
         }
     }
 
