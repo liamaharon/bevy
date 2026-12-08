@@ -716,9 +716,12 @@ pub struct ViewTarget {
 /// running. Only add it to a camera that is alone in drawing to its image, and
 /// whose passes sample neither their main texture nor the image.
 ///
-/// Window targets keep the copy: drawing straight into the swapchain image
-/// makes the first pass wait for that image rather than only the copy, which
-/// can cost more than the copy saves (a PowerVR GE8320 ran slower).
+/// A window target qualifies too, while its output is the swapchain image
+/// itself (a screenshot swaps in a texture of its own, and the copy runs).
+/// The camera keeps its [`CameraMainTextureUsages`] for the copy it falls back
+/// to; the swapchain image needs only to be a render attachment. A frame's
+/// passes go in one submission, which already waits on the swapchain image for
+/// the copy, so drawing into it earlier adds no wait.
 #[derive(Component, ExtractComponent, Clone, Copy, Default, Debug)]
 pub struct DirectOutput;
 
@@ -1228,6 +1231,7 @@ pub fn prepare_view_targets(
     )>,
     view_target_attachments: Res<ViewTargetAttachments>,
     images: Res<RenderAssets<GpuImage>>,
+    windows: Res<ExtractedWindows>,
     mut main_texture_atomics: Local<HashMap<MainTextureKey, Weak<AtomicUsize>>>,
 ) {
     main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
@@ -1341,34 +1345,63 @@ pub fn prepare_view_targets(
         // Straight into the target image (see `DirectOutput`): the main
         // texture is the image itself, so the upscaling pass has nothing to copy
         // (it skips). Only where that copy would have changed nothing.
+        let copy_changes_nothing =
+            |texture: &wgpu::Texture, usage: TextureUsages, out: &OutputColorAttachment| {
+                texture.width() == target_size.x
+                    && texture.height() == target_size.y
+                    && texture.usage().contains(usage)
+                    && out.view_format == main_texture_format
+                    && msaa.samples() == 1
+                    && converted_clear_color.is_some()
+                    && camera.viewport.is_none()
+                    && matches!(
+                        camera.output_mode,
+                        bevy_camera::CameraOutputMode::Write {
+                            blend_state: None,
+                            ..
+                        }
+                    )
+                    && matches!(
+                        camera.compositing_space,
+                        None | Some(CompositingSpace::Linear)
+                    )
+            };
         let direct = match (&camera.target, out_attachment) {
             (Some(NormalizedRenderTarget::Image(image)), Some(out)) if direct_output => images
                 .get(&image.handle)
                 .filter(|gpu| {
                     gpu.texture_view.id() == out.view.id()
                         && gpu.texture_view_descriptor.is_none()
-                        && gpu.texture.width() == target_size.x
-                        && gpu.texture.height() == target_size.y
-                        && gpu.texture.usage().contains(texture_usage.0)
-                        && out.view_format == main_texture_format
-                        && msaa.samples() == 1
-                        && converted_clear_color.is_some()
-                        && camera.viewport.is_none()
-                        && matches!(
-                            camera.output_mode,
-                            bevy_camera::CameraOutputMode::Write {
-                                blend_state: None,
-                                ..
-                            }
-                        )
-                        && matches!(
-                            camera.compositing_space,
-                            None | Some(CompositingSpace::Linear)
-                        )
+                        && copy_changes_nothing(&gpu.texture, texture_usage.0, out)
                 })
                 .map(|gpu| CachedTexture {
                     texture: gpu.texture.clone(),
                     default_view: out.view.clone(),
+                }),
+            (Some(NormalizedRenderTarget::Window(window)), Some(out)) if direct_output => windows
+                .get(&window.entity())
+                .and_then(|window| {
+                    window
+                        .swap_chain_texture
+                        .as_ref()
+                        .zip(window.swap_chain_texture_view.as_ref())
+                })
+                .filter(|(surface, view)| {
+                    view.id() == out.view.id()
+                        && copy_changes_nothing(
+                            &surface.texture,
+                            TextureUsages::RENDER_ATTACHMENT,
+                            out,
+                        )
+                })
+                .map(|(surface, _)| {
+                    // No copy writes the output now, and the window presents
+                    // only an output something wrote: the camera's passes do.
+                    out.mark_written();
+                    CachedTexture {
+                        texture: surface.texture.clone().into(),
+                        default_view: out.view.clone(),
+                    }
                 }),
             _ => None,
         };

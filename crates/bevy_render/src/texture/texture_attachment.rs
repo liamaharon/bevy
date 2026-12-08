@@ -170,6 +170,12 @@ impl OutputColorAttachment {
         }
     }
 
+    /// Records that a render pass writes this attachment without asking for it
+    /// here: a camera drawing straight into it (see [`crate::view::DirectOutput`]).
+    pub(crate) fn mark_written(&self) {
+        self.is_first_call.store(false, Ordering::SeqCst);
+    }
+
     /// Returns `true` if this attachment has been written to by a render pass.
     // we re-use is_first_call atomic to track usage, which assumes that calls to get_attachment
     // are always consumed by a render pass that writes to the attachment
