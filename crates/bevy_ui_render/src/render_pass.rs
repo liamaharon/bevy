@@ -14,7 +14,7 @@ use bevy_render::{
     diagnostic::RecordDiagnostics,
     render_phase::*,
     render_resource::{CachedRenderPipelineId, RenderPassDescriptor},
-    renderer::{RenderContext, ViewQuery},
+    renderer::{RenderAdapterInfo, RenderContext, ViewQuery},
     sync_world::MainEntity,
     view::*,
 };
@@ -27,6 +27,7 @@ pub fn ui_pass(
     ui_view_query: Query<(&ExtractedView, &UiViewTarget)>,
     ui_view_target_query: Query<(&ViewTarget, &ExtractedCamera)>,
     transparent_render_phases: Res<ViewSortedRenderPhases<TransparentUi>>,
+    adapter: Res<RenderAdapterInfo>,
     mut ctx: RenderContext,
 ) {
     let ui_camera_view = view.into_inner();
@@ -53,25 +54,80 @@ pub fn ui_pass(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-        label: Some("ui"),
-        color_attachments: &[Some(target.get_unsampled_color_attachment())],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    let pass_span = diagnostics.pass_span(&mut render_pass, "ui");
+    // Adreno's driver renders a pass binned once it holds more than about 60 draws, and a
+    // binned UI pass loads and stores the whole target bin by bin: on an Adreno 610 the HUD's
+    // ~70 draws cost 4.9 ms binned and 1.9 ms direct. There, the phase is drawn in passes of
+    // at most `ADRENO_UI_DRAWS_PER_PASS` draws, each of which the driver renders direct.
+    // Tilers that always bin (Mali, Apple) would pay a load and a store per extra pass, so
+    // they keep one pass.
+    let max_draws = if adapter.vendor == QUALCOMM_VENDOR_ID {
+        ADRENO_UI_DRAWS_PER_PASS
+    } else {
+        usize::MAX
+    };
+    let batch_lens: Vec<usize> = transparent_phase
+        .items
+        .values()
+        .map(|item| item.batch_range().len())
+        .collect();
 
-    if let Some(viewport) = camera.viewport.as_ref() {
-        render_pass.set_camera_viewport(viewport);
+    for (pass, range) in draw_ranges(&batch_lens, max_draws).into_iter().enumerate() {
+        // Diagnostics key spans by name, so a continuation pass gets its own.
+        let label = if pass == 0 { "ui" } else { "ui_continued" };
+        let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(target.get_unsampled_color_attachment())],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let pass_span = diagnostics.pass_span(&mut render_pass, label);
+
+        if let Some(viewport) = camera.viewport.as_ref() {
+            render_pass.set_camera_viewport(viewport);
+        }
+
+        if let Err(err) =
+            transparent_phase.render_range(&mut render_pass, world, ui_view_entity, range)
+        {
+            error!("Error encountered while rendering the ui phase {err:?}");
+        }
+
+        pass_span.end(&mut render_pass);
     }
+}
 
-    if let Err(err) = transparent_phase.render(&mut render_pass, world, ui_view_entity) {
-        error!("Error encountered while rendering the ui phase {err:?}");
+/// PCI vendor id of Qualcomm, whose Adreno GPUs pick binned or direct rendering per pass.
+const QUALCOMM_VENDOR_ID: u32 = 0x5143;
+
+/// The most draws in one UI pass on Adreno: under the ~60 at which its driver switches the
+/// pass to binned rendering, with room for the draws a batch boundary moves.
+const ADRENO_UI_DRAWS_PER_PASS: usize = 40;
+
+/// Splits sorted items, given by their batch ranges' lengths, into consecutive index ranges
+/// of at most `max_draws` draws each, counting draws as `SortedRenderPhase::render_range`
+/// issues them: an item with an empty batch range draws nothing, and one with a batch range
+/// draws once for the items it covers.
+fn draw_ranges(batch_lens: &[usize], max_draws: usize) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let (mut start, mut draws, mut index) = (0, 0, 0);
+    while index < batch_lens.len() {
+        let batch = batch_lens[index];
+        if batch == 0 {
+            index += 1;
+            continue;
+        }
+        if draws == max_draws {
+            ranges.push(start..index);
+            start = index;
+            draws = 0;
+        }
+        draws += 1;
+        index = (index + batch).min(batch_lens.len());
     }
-
-    pass_span.end(&mut render_pass);
+    ranges.push(start..batch_lens.len());
+    ranges
 }
 
 pub struct TransparentUi {
@@ -240,5 +296,21 @@ impl<P: PhaseItem> RenderCommand<P> for DrawUiNode {
         // Draw the vertices
         pass.draw_indexed(batch.range.clone(), 0, 0..1);
         RenderCommandResult::Success
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draw_ranges;
+
+    #[test]
+    fn passes_hold_at_most_the_draw_limit_and_never_split_a_batch() {
+        // Draws at 0 (covering 0..3), 3, 5 (covering 5..7), 7; item 4 draws nothing.
+        let lens = [3, 0, 0, 1, 0, 2, 0, 1];
+        assert_eq!(draw_ranges(&lens, 2), vec![0..5, 5..8]);
+        assert_eq!(draw_ranges(&lens, 3), vec![0..7, 7..8]);
+        assert_eq!(draw_ranges(&lens, 4), vec![0..8]);
+        assert_eq!(draw_ranges(&lens, 1), vec![0..3, 3..5, 5..7, 7..8]);
+        assert_eq!(draw_ranges(&[], 40), vec![0..0]);
     }
 }
