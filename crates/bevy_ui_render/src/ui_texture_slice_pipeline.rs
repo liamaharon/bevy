@@ -215,6 +215,8 @@ pub struct ExtractedUiTextureSlices {
 pub fn extract_ui_texture_slices(
     mut commands: Commands,
     mut extracted_ui_slicers: ResMut<ExtractedUiTextureSlices>,
+    mut extracted_uinodes: ResMut<ExtractedUiNodes>,
+    images: Extract<Res<Assets<Image>>>,
     texture_atlases: Extract<Res<Assets<TextureAtlasLayout>>>,
     slicers_query: Extract<
         Query<(
@@ -285,10 +287,78 @@ pub fn extract_ui_texture_slices(
             }
         };
 
+        let node_transform =
+            Affine2::from(*transform) * Affine2::from_translation(visual_box.center());
+
+        // Cut the node into one plain quad per slice and per tile, drawn by the main UI
+        // pipeline: each quad's UVs span its slice, the mapping the slice shader works out per
+        // pixel. Falls back to the slice shader when the image's size is unknown here or the
+        // tiling would take too many quads.
+        let region = atlas_rect.or_else(|| {
+            images.get(image.image.id()).map(|source| Rect {
+                min: Vec2::ZERO,
+                max: source.size_f32(),
+            })
+        });
+        if let Some(region) = region
+            && let Some(quads) = slice_quads(
+                region,
+                visual_box.size(),
+                uinode.inverse_scale_factor,
+                &image_scale_mode,
+            )
+        {
+            let size = visual_box.size();
+            for (target, texture) in quads {
+                let quad_size = target.size() * size;
+                let mut tex_min = region.min + texture.min * region.size();
+                let mut tex_max = region.min + texture.max * region.size();
+                // A flipped node samples the flipped region, as the slice shader does: the quad
+                // stays put and its UVs mirror within the region.
+                if image.flip_x {
+                    (tex_min.x, tex_max.x) = (
+                        region.max.x - texture.max.x * region.size().x,
+                        region.max.x - texture.min.x * region.size().x,
+                    );
+                }
+                if image.flip_y {
+                    (tex_min.y, tex_max.y) = (
+                        region.max.y - texture.max.y * region.size().y,
+                        region.max.y - texture.min.y * region.size().y,
+                    );
+                }
+                let atlas_scaling = quad_size / (tex_max - tex_min);
+                extracted_uinodes.uinodes.push(ExtractedUiNode {
+                    z_order: stack_index.0 as f32 + stack_z_offsets::IMAGE,
+                    render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                    clip: clip.map(|clip| clip.clip),
+                    image: image.image.id(),
+                    extracted_camera_entity,
+                    transform: node_transform
+                        * Affine2::from_translation((target.center() - 0.5) * size),
+                    item: ExtractedUiItem::Node {
+                        color: image.color.into(),
+                        rect: Rect {
+                            min: tex_min * atlas_scaling,
+                            max: tex_max * atlas_scaling,
+                        },
+                        atlas_scaling: Some(atlas_scaling),
+                        flip_x: image.flip_x,
+                        flip_y: image.flip_y,
+                        border: BorderRect::ZERO,
+                        border_radius: ResolvedBorderRadius::ZERO,
+                        node_type: NodeType::Rect,
+                    },
+                    main_entity: entity.into(),
+                });
+            }
+            continue;
+        }
+
         extracted_ui_slicers.slices.push(ExtractedUiTextureSlice {
             render_entity: commands.spawn(TemporaryRenderEntity).id(),
             stack_index: stack_index.0,
-            transform: Affine2::from(*transform) * Affine2::from_translation(visual_box.center()),
+            transform: node_transform,
             color: image.color.into(),
             rect: Rect {
                 min: Vec2::ZERO,
@@ -721,6 +791,101 @@ impl<P: PhaseItem> RenderCommand<P> for DrawSlicer {
     }
 }
 
+/// The most quads one sliced or tiled node is cut into; past it the slice shader draws it.
+const MAX_SLICE_QUADS: usize = 256;
+
+/// One run of an axis: the node's span and the region's span it samples, both normalized.
+type AxisSpan = (f32, f32, f32, f32);
+
+/// The spans one band of an axis cuts into: a single span, or one per repeat when the band
+/// tiles, the last cut short where the node ends. `None` past [`MAX_SLICE_QUADS`] or when a
+/// span would sample no texels.
+fn band_spans(band: AxisSpan, repeat: f32, out: &mut Vec<AxisSpan>) -> Option<()> {
+    let (start, end, tex_start, tex_end) = band;
+    let length = end - start;
+    if length <= 1.0e-6 {
+        return Some(());
+    }
+    if tex_end - tex_start <= 0.0 || !repeat.is_finite() || repeat <= 0.0 {
+        return None;
+    }
+    let tile = length / repeat;
+    let count = repeat.ceil() as usize;
+    if count > MAX_SLICE_QUADS {
+        return None;
+    }
+    for k in 0..count {
+        let tile_start = start + k as f32 * tile;
+        let tile_end = (tile_start + tile).min(end);
+        if tile_end - tile_start <= 1.0e-6 {
+            continue;
+        }
+        let fraction = (tile_end - tile_start) / tile;
+        out.push((
+            tile_start,
+            tile_end,
+            tex_start,
+            tex_start + fraction * (tex_end - tex_start),
+        ));
+    }
+    Some(())
+}
+
+/// Cuts a sliced or tiled node into quads: for each, the node rect it covers and the region
+/// rect it samples, both normalized to `[0, 1]`. Matches `ui_texture_slice.wgsl`: corners
+/// stretch, sides and centre repeat with their own counts.
+fn slice_quads(
+    region: Rect,
+    node_size: Vec2,
+    inverse_scale_factor: f32,
+    image_scale_mode: &SpriteImageMode,
+) -> Option<Vec<(Rect, Rect)>> {
+    let region_size = region.size();
+    if region_size.cmple(Vec2::ZERO).any() {
+        return None;
+    }
+    let [slices, border, repeat] =
+        compute_texture_slices(region_size, node_size * inverse_scale_factor, image_scale_mode);
+    let bands = |axis: usize| -> [AxisSpan; 3] {
+        let (il, ih) = (border[axis], border[axis + 2]);
+        let (tl, th) = (slices[axis], slices[axis + 2]);
+        [(0.0, il, 0.0, tl), (il, ih, tl, th), (ih, 1.0, th, 1.0)]
+    };
+    let (x_bands, y_bands) = (bands(0), bands(1));
+    let mut quads = Vec::new();
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for (column, &x_band) in x_bands.iter().enumerate() {
+        for (row, &y_band) in y_bands.iter().enumerate() {
+            let centre = column == 1 && row == 1;
+            xs.clear();
+            ys.clear();
+            band_spans(
+                x_band,
+                if column != 1 { 1.0 } else if centre { repeat[2] } else { repeat[0] },
+                &mut xs,
+            )?;
+            band_spans(
+                y_band,
+                if row != 1 { 1.0 } else if centre { repeat[3] } else { repeat[1] },
+                &mut ys,
+            )?;
+            if quads.len() + xs.len() * ys.len() > MAX_SLICE_QUADS {
+                return None;
+            }
+            for &(x0, x1, u0, u1) in &xs {
+                for &(y0, y1, v0, v1) in &ys {
+                    quads.push((
+                        Rect::new(x0, y0, x1, y1),
+                        Rect::new(u0, v0, u1, v1),
+                    ));
+                }
+            }
+        }
+    }
+    Some(quads)
+}
+
 fn compute_texture_slices(
     image_size: Vec2,
     target_size: Vec2,
@@ -814,5 +979,120 @@ fn compute_tiled_subaxis(image_extent: f32, target_extent: f32, mode: &SliceScal
             let s = image_extent * *stretch_value;
             target_extent / s
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `map_axis_with_repeat` from `ui_texture_slice.wgsl`.
+    fn shader_axis(p: f32, il: f32, ih: f32, tl: f32, th: f32, r: f32) -> f32 {
+        if p < il {
+            (p / il) * tl
+        } else if ih < p {
+            th + ((p - ih) / (1. - ih)) * (1. - th)
+        } else {
+            tl + ((r * (p - il)) / (ih - il)).fract() * (th - tl)
+        }
+    }
+
+    /// `map_uvs_to_slice` from `ui_texture_slice.wgsl`.
+    fn shader_uv(uv: Vec2, s: [[f32; 4]; 3]) -> Vec2 {
+        let [slices, border, repeat] = s;
+        let centre = border[0] <= uv.x && uv.x <= border[2] && border[1] <= uv.y && uv.y <= border[3];
+        let r = if centre {
+            Vec2::new(repeat[2], repeat[3])
+        } else {
+            Vec2::new(repeat[0], repeat[1])
+        };
+        Vec2::new(
+            shader_axis(uv.x, border[0], border[2], slices[0], slices[2], r.x),
+            shader_axis(uv.y, border[1], border[3], slices[1], slices[3], r.y),
+        )
+    }
+
+    fn check(region: Rect, node: Vec2, mode: SpriteImageMode) {
+        let quads = slice_quads(region, node, 1., &mode).unwrap();
+        let s = compute_texture_slices(region.size(), node, &mode);
+        // Every pixel centre falls in exactly one quad and samples where the shader does,
+        // away from tile seams where `fract` wraps.
+        let mut covered = 0;
+        for py in 0..node.y as u32 {
+            for px in 0..node.x as u32 {
+                let uv = (Vec2::new(px as f32, py as f32) + 0.5) / node;
+                let hits: Vec<_> = quads
+                    .iter()
+                    .filter(|(t, _)| t.min.x <= uv.x && uv.x < t.max.x && t.min.y <= uv.y && uv.y < t.max.y)
+                    .collect();
+                assert_eq!(hits.len(), 1, "pixel {px},{py}");
+                let (t, x) = hits[0];
+                let local = (uv - t.min) / t.size();
+                let ours = x.min + local * x.size();
+                let theirs = shader_uv(uv, s);
+                if (ours - theirs).abs().max_element() > 1.0e-3 {
+                    assert!(
+                        local.min_element() < 1.0e-3 || local.max_element() > 1. - 1.0e-3,
+                        "pixel {px},{py}: {ours} vs {theirs}"
+                    );
+                }
+                covered += 1;
+            }
+        }
+        assert_eq!(covered, (node.x * node.y) as usize);
+    }
+
+    #[test]
+    fn quads_sample_where_the_slice_shader_does() {
+        let region = Rect::new(0., 0., 48., 32.);
+        check(
+            region,
+            Vec2::new(203., 37.),
+            SpriteImageMode::Tiled {
+                tile_x: true,
+                tile_y: false,
+                stretch_value: 1.,
+            },
+        );
+        check(
+            region,
+            Vec2::new(150., 90.),
+            SpriteImageMode::Tiled {
+                tile_x: true,
+                tile_y: true,
+                stretch_value: 0.7,
+            },
+        );
+        for (sides, center) in [
+            (SliceScaleMode::Stretch, SliceScaleMode::Stretch),
+            (
+                SliceScaleMode::Tile { stretch_value: 1. },
+                SliceScaleMode::Tile { stretch_value: 0.5 },
+            ),
+        ] {
+            check(
+                region,
+                Vec2::new(177., 61.),
+                SpriteImageMode::Sliced(TextureSlicer {
+                    border: BorderRect {
+                        min_inset: Vec2::new(10., 6.),
+                        max_inset: Vec2::new(14., 9.),
+                    },
+                    center_scale_mode: center,
+                    sides_scale_mode: sides,
+                    max_corner_scale: 1.,
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn too_many_tiles_fall_back_to_the_shader() {
+        let mode = SpriteImageMode::Tiled {
+            tile_x: true,
+            tile_y: true,
+            stretch_value: 0.01,
+        };
+        assert!(slice_quads(Rect::new(0., 0., 8., 8.), Vec2::splat(400.), 1., &mode).is_none());
     }
 }
