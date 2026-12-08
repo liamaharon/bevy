@@ -25,7 +25,7 @@ use bevy_ecs::prelude::*;
 use bevy_math::FloatOrd;
 use bevy_render::{
     camera::ExtractedCamera,
-    extract_component::ExtractComponentPlugin,
+    extract_component::{ExtractComponent, ExtractComponentPlugin},
     render_phase::{
         sort_phase_system, BinnedPhaseItem, CachedRenderPipelinePhaseItem, DrawFunctionId,
         DrawFunctions, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem, ViewBinnedRenderPhases,
@@ -44,6 +44,26 @@ use bevy_render::{
 
 pub const CORE_2D_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 
+/// The part of a 2D camera's target its main pass draws in: physical pixels,
+/// from the target's top left. Pixels outside it keep what the pass's load
+/// left there (the clear colour, for a camera that clears). Unlike a
+/// [`Viewport`](bevy_camera::Viewport), it changes neither the projection nor
+/// the view any shader sees, so a camera whose edges something opaque always
+/// covers can skip shading them without anything it draws changing. Clamped
+/// to the target; a rect with no pixels in the target is ignored.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, ExtractComponent)]
+pub struct MainPassScissor(pub bevy_math::URect);
+
+impl MainPassScissor {
+    /// The rect within a target of `size`, as `(x, y, width, height)`, or
+    /// `None` where nothing of it lies within the target.
+    pub fn clamped(&self, size: bevy_math::UVec2) -> Option<(u32, u32, u32, u32)> {
+        let min = self.0.min.min(size);
+        let max = self.0.max.min(size);
+        (max.x > min.x && max.y > min.y).then(|| (min.x, min.y, max.x - min.x, max.y - min.y))
+    }
+}
+
 pub struct Core2dPlugin;
 
 impl Plugin for Core2dPlugin {
@@ -53,7 +73,10 @@ impl Plugin for Core2dPlugin {
                 CameraRenderGraph::new(Core2d)
             })
             .register_required_components_with::<Camera2d, Tonemapping>(|| Tonemapping::None)
-            .add_plugins(ExtractComponentPlugin::<Camera2d>::default());
+            .add_plugins((
+                ExtractComponentPlugin::<Camera2d>::default(),
+                ExtractComponentPlugin::<MainPassScissor>::default(),
+            ));
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -459,5 +482,24 @@ pub fn prepare_core_2d_depth_textures(
         commands
             .entity(view)
             .insert(ViewDepthTexture::new(cached_texture, Some(0.0)));
+    }
+}
+
+#[cfg(test)]
+mod main_pass_scissor_tests {
+    use super::MainPassScissor;
+    use bevy_math::{URect, UVec2};
+
+    #[test]
+    fn a_scissor_is_clamped_to_its_target() {
+        let size = UVec2::new(1080, 2400);
+        let rows = MainPassScissor(URect::new(0, 230, 1080, 2130));
+        assert_eq!(rows.clamped(size), Some((0, 230, 1080, 1900)));
+        let past = MainPassScissor(URect::new(0, 230, 4000, 9000));
+        assert_eq!(past.clamped(size), Some((0, 230, 1080, 2170)));
+        let outside = MainPassScissor(URect::new(0, 2500, 1080, 2600));
+        assert_eq!(outside.clamped(size), None);
+        let empty = MainPassScissor(URect::new(0, 400, 1080, 400));
+        assert_eq!(empty.clamped(size), None);
     }
 }

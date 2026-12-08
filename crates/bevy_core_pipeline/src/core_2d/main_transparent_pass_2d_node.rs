@@ -1,4 +1,4 @@
-use crate::core_2d::{AlphaMask2d, Opaque2d, Transparent2d};
+use crate::core_2d::{AlphaMask2d, MainPassScissor, Opaque2d, Transparent2d};
 use bevy_ecs::prelude::*;
 use bevy_log::error;
 #[cfg(feature = "trace")]
@@ -24,6 +24,7 @@ pub fn main_transparent_pass_2d(
         &ExtractedView,
         &ViewTarget,
         &ViewDepthTexture,
+        Option<&MainPassScissor>,
     )>,
     transparent_phases: Res<ViewSortedRenderPhases<Transparent2d>>,
     opaque_phases: Res<ViewBinnedRenderPhases<Opaque2d>>,
@@ -31,7 +32,7 @@ pub fn main_transparent_pass_2d(
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
-    let (camera, extracted_view, target, depth) = view.into_inner();
+    let (camera, extracted_view, target, depth, scissor) = view.into_inner();
 
     let Some(transparent_phase) = transparent_phases.get(&extracted_view.retained_view_entity)
     else {
@@ -61,6 +62,12 @@ pub fn main_transparent_pass_2d(
         if let Some(viewport) = camera.viewport.as_ref() {
             render_pass.set_camera_viewport(viewport);
         }
+        if let Some((x, y, width, height)) = scissor
+            .zip(camera.physical_target_size)
+            .and_then(|(scissor, size)| scissor.clamped(size))
+        {
+            render_pass.set_scissor_rect(x, y, width, height);
+        }
 
         if let Some(phase) = opaque_phases.get(&extracted_view.retained_view_entity)
             && !phase.is_empty()
@@ -89,7 +96,7 @@ pub fn main_transparent_pass_2d(
     // WebGL2 quirk: if ending with a render pass with a custom viewport, the viewport isn't
     // reset for the next render pass so add an empty render pass without a custom viewport
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-    if camera.viewport.is_some() {
+    if camera.viewport.is_some() || scissor.is_some() {
         #[cfg(feature = "trace")]
         let _reset_viewport_pass_2d = info_span!("reset_viewport_pass_2d").entered();
 
