@@ -49,6 +49,11 @@ pub fn init_ui_pipeline(mut commands: Commands, asset_server: Res<AssetServer>) 
 pub struct UiPipelineKey {
     pub target_format: TextureFormat,
     pub anti_alias: bool,
+    /// Every item drawn with this pipeline is a rectangle with no corner
+    /// radius and no border (an image, a glyph or a flat fill), so the shader
+    /// skips the rounded-box and border maths, which reduce exactly to the
+    /// rectangle for them.
+    pub plain: bool,
 }
 
 impl SpecializedRenderPipeline for UiPipeline {
@@ -76,11 +81,13 @@ impl SpecializedRenderPipeline for UiPipeline {
                 VertexFormat::Float32x2,
             ],
         );
-        let shader_defs = if key.anti_alias {
-            vec!["ANTI_ALIAS".into()]
-        } else {
-            Vec::new()
-        };
+        let mut shader_defs = Vec::new();
+        if key.anti_alias {
+            shader_defs.push("ANTI_ALIAS".into());
+        }
+        if key.plain {
+            shader_defs.push("PLAIN_RECT".into());
+        }
 
         RenderPipelineDescriptor {
             vertex: VertexState {

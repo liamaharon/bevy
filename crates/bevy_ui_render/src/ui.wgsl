@@ -25,8 +25,10 @@ struct VertexOutput {
 
     @location(2) @interpolate(flat) size: vec2<f32>,
     @location(3) @interpolate(flat) flags: u32,
+#ifndef PLAIN_RECT
     @location(4) @interpolate(flat) radius: vec4<f32>,    
     @location(5) @interpolate(flat) border: vec4<f32>,    
+#endif
 
     // Position relative to the center of the rectangle.
     @location(6) point: vec2<f32>,
@@ -53,9 +55,11 @@ fn vertex(
     out.position = view.clip_from_world * vec4(vertex_position, 1.0);
     out.color = vertex_color;
     out.flags = flags;
+#ifndef PLAIN_RECT
     out.radius = radius;
-    out.size = size;
     out.border = border;
+#endif
+    out.size = size;
     out.point = point;
 
     return out;
@@ -212,6 +216,25 @@ fn draw_uinode_background(
     return vec4(color.rgb, saturate(color.a * t));
 }
 
+#ifdef PLAIN_RECT
+// An image, glyph or flat fill with no corner radius and no border: what
+// `draw_uinode_background` computes for it, without the rounded-box and
+// border maths that reduce to this at radius and inset zero.
+@fragment
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    let texture_color = textureSample(sprite_texture, sprite_sampler, in.uv);
+    let color = select(in.color, in.color * texture_color, enabled(in.flags, TEXTURED));
+    // `sd_rounded_box` with every radius zero.
+    let q = abs(in.point) - 0.5 * in.size;
+    let distance = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
+#ifdef ANTI_ALIAS
+    let t = antialias(distance);
+#else
+    let t = 1.0 - step(0.0, distance);
+#endif
+    return vec4(color.rgb, saturate(color.a * t));
+}
+#else
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let texture_color = textureSample(sprite_texture, sprite_sampler, in.uv);
@@ -226,3 +249,4 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         return draw_uinode_background(color, in.point, in.size, in.radius, in.border, in.flags);
     }
 }
+#endif

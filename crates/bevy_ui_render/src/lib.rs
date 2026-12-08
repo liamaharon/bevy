@@ -1544,12 +1544,23 @@ pub fn queue_uinodes(
             continue;
         };
 
+        let plain = match &extracted_uinode.item {
+            ExtractedUiItem::Glyphs { .. } => true,
+            ExtractedUiItem::Node {
+                node_type: NodeType::Rect,
+                border_radius,
+                border,
+                ..
+            } => *border_radius == ResolvedBorderRadius::ZERO && *border == BorderRect::ZERO,
+            ExtractedUiItem::Node { .. } => false,
+        };
         let pipeline = pipelines.specialize(
             &pipeline_cache,
             &ui_pipeline,
             UiPipelineKey {
                 target_format: view.target_format,
                 anti_alias: matches!(ui_anti_alias, None | Some(UiAntiAlias::On)),
+                plain,
             },
         );
 
@@ -1618,6 +1629,9 @@ pub fn prepare_uinodes(
         for ui_phase in phases.values_mut() {
             let mut batch_item_index = 0;
             let mut batch_image_handle = None;
+            // A batch draws with its first item's pipeline, so a plain and a
+            // rounded item never share one.
+            let mut batch_pipeline = None;
 
             for item_index in 0..ui_phase.items.len() {
                 let item = &mut ui_phase.items[item_index];
@@ -1631,9 +1645,11 @@ pub fn prepare_uinodes(
                 };
 
                 let mut existing_batch = batches.last_mut();
+                let item_pipeline = item.pipeline;
 
                 if batch_image_handle.is_none()
                     || existing_batch.is_none()
+                    || batch_pipeline != Some(item_pipeline)
                     || (batch_image_handle != Some(AssetId::default())
                         && extracted_uinode.image != AssetId::default()
                         && batch_image_handle != Some(extracted_uinode.image))
@@ -1641,6 +1657,7 @@ pub fn prepare_uinodes(
                     if let Some(gpu_image) = gpu_images.get(extracted_uinode.image) {
                         batch_item_index = item_index;
                         batch_image_handle = Some(extracted_uinode.image);
+                        batch_pipeline = Some(item_pipeline);
 
                         let new_batch = UiBatch {
                             range: vertices_index..vertices_index,
