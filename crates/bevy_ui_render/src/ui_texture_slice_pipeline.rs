@@ -354,7 +354,7 @@ pub fn extract_ui_texture_slices(
                         flip_y: image.flip_y,
                         border: BorderRect::ZERO,
                         border_radius: ResolvedBorderRadius::ZERO,
-                        node_type: NodeType::Rect,
+                        node_type: NodeType::Slice,
                     },
                     main_entity: entity.into(),
                 });

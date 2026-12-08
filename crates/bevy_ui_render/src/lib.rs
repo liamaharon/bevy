@@ -341,6 +341,9 @@ pub struct ExtractedUiNode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NodeType {
     Rect,
+    /// A piece of a sliced or tiled image: a plain rectangle whose edges are not faded, as the
+    /// slice shader never faded the pieces it drew.
+    Slice,
     Inverted,
     Border(u32), // shader flags
 }
@@ -1506,6 +1509,8 @@ pub mod shader_flags {
     pub const BORDER_BOTTOM: u32 = 2048;
     pub const BORDER_ALL: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
     pub const INVERT: u32 = 4096;
+    /// Plain rectangles only: no fade at the edges.
+    pub const SHARP: u32 = 8192;
 }
 
 pub fn queue_uinodes(
@@ -1547,7 +1552,7 @@ pub fn queue_uinodes(
         let plain = match &extracted_uinode.item {
             ExtractedUiItem::Glyphs { .. } => true,
             ExtractedUiItem::Node {
-                node_type: NodeType::Rect,
+                node_type: NodeType::Rect | NodeType::Slice,
                 border_radius,
                 border,
                 ..
@@ -1848,6 +1853,9 @@ pub fn prepare_uinodes(
                             }
                             NodeType::Inverted => {
                                 flags |= INVERT;
+                            }
+                            NodeType::Slice => {
+                                flags |= shader_flags::SHARP;
                             }
                             _ => {}
                         }

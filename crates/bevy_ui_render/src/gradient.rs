@@ -395,7 +395,7 @@ pub fn extract_gradients(
                     extracted_uinodes.uinodes.push(ExtractedUiNode {
                         z_order: stack_index.0 as f32
                             + match node_type {
-                                NodeType::Rect | NodeType::Inverted => stack_z_offsets::GRADIENT,
+                                NodeType::Rect | NodeType::Slice | NodeType::Inverted => stack_z_offsets::GRADIENT,
                                 NodeType::Border(_) => stack_z_offsets::BORDER_GRADIENT,
                             },
                         image: AssetId::default(),
@@ -621,7 +621,7 @@ pub fn queue_gradient(
             sort_key: FloatOrd(
                 gradient.stack_index as f32
                     + match gradient.node_type {
-                        NodeType::Rect | NodeType::Inverted => stack_z_offsets::GRADIENT,
+                        NodeType::Rect | NodeType::Slice | NodeType::Inverted => stack_z_offsets::GRADIENT,
                         NodeType::Border(_) => stack_z_offsets::BORDER_GRADIENT,
                     },
             ),

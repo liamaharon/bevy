@@ -12,6 +12,8 @@ const BORDER_RIGHT: u32 = 1024u;
 const BORDER_BOTTOM: u32 = 2048u;
 const BORDER_ANY: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
 const INVERT: u32 = 4096u;
+// Plain rectangles only: no fade at the edges.
+const SHARP: u32 = 8192u;
 
 fn enabled(flags: u32, mask: u32) -> bool {
     return (flags & mask) != 0u;
@@ -228,7 +230,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let q = abs(in.point) - 0.5 * in.size;
     let distance = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
 #ifdef ANTI_ALIAS
-    let t = antialias(distance);
+    // A slice of an image is drawn whole: the rasterizer alone decides its
+    // pixels, so neighbouring slices meet without a faded seam.
+    let t = select(antialias(distance), 1.0, enabled(in.flags, SHARP));
 #else
     let t = 1.0 - step(0.0, distance);
 #endif
