@@ -60,20 +60,21 @@ pub fn ui_pass(
     // at most `ADRENO_UI_DRAWS_PER_PASS` draws, each of which the driver renders direct.
     // Tilers that always bin (Mali, Apple) would pay a load and a store per extra pass, so
     // they keep one pass.
-    let max_draws = if adapter.vendor == QUALCOMM_VENDOR_ID {
-        ADRENO_UI_DRAWS_PER_PASS
+    let ranges = if adapter.vendor == QUALCOMM_VENDOR_ID {
+        let batch_lens: Vec<usize> = transparent_phase
+            .items
+            .values()
+            .map(|item| item.batch_range().len())
+            .collect();
+        draw_ranges(&batch_lens, ADRENO_UI_DRAWS_PER_PASS)
     } else {
-        usize::MAX
+        vec![0..transparent_phase.items.len()]
     };
-    let batch_lens: Vec<usize> = transparent_phase
-        .items
-        .values()
-        .map(|item| item.batch_range().len())
-        .collect();
 
-    for (pass, range) in draw_ranges(&batch_lens, max_draws).into_iter().enumerate() {
-        // Diagnostics key spans by name, so a continuation pass gets its own.
-        let label = if pass == 0 { "ui" } else { "ui_continued" };
+    for (pass, range) in ranges.into_iter().enumerate() {
+        // Diagnostics key spans by name and add each span as a measurement, so each pass
+        // gets its own name: two passes of one name would read as their mean, not their sum.
+        let label = UI_PASS_LABELS[pass.min(UI_PASS_LABELS.len() - 1)];
         let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(target.get_unsampled_color_attachment())],
@@ -97,6 +98,19 @@ pub fn ui_pass(
         pass_span.end(&mut render_pass);
     }
 }
+
+/// The UI passes' labels, in order. The last stands for any beyond it, more than any UI
+/// draws in at `ADRENO_UI_DRAWS_PER_PASS` a pass.
+const UI_PASS_LABELS: [&str; 8] = [
+    "ui",
+    "ui_continued",
+    "ui_continued_2",
+    "ui_continued_3",
+    "ui_continued_4",
+    "ui_continued_5",
+    "ui_continued_6",
+    "ui_continued_7",
+];
 
 /// PCI vendor id of Qualcomm, whose Adreno GPUs pick binned or direct rendering per pass.
 const QUALCOMM_VENDOR_ID: u32 = 0x5143;
