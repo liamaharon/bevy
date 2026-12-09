@@ -562,7 +562,7 @@ impl PipelineCache {
                             // TODO: Should this be the same as the vertex compilation options?
                             compilation_options,
                         }),
-                    cache: None,
+                    cache: WGPU_PIPELINE_CACHE.get(),
                 };
 
                 let fragment_shader = descriptor.fragment.as_ref().map(|f| &f.shader);
@@ -624,7 +624,7 @@ impl PipelineCache {
                         zero_initialize_workgroup_memory: descriptor
                             .zero_initialize_workgroup_memory,
                     },
-                    cache: None,
+                    cache: WGPU_PIPELINE_CACHE.get(),
                 };
 
                 let label = descriptor.label.as_deref();
@@ -824,6 +824,46 @@ static PIPELINE_COMPILE_OBSERVER: OnceLock<PipelineCompileObserver> = OnceLock::
 /// first call has an effect.
 pub fn set_pipeline_compile_observer(observer: PipelineCompileObserver) {
     let _ = PIPELINE_COMPILE_OBSERVER.set(observer);
+}
+
+static WGPU_PIPELINE_CACHE: OnceLock<wgpu::PipelineCache> = OnceLock::new();
+
+/// Makes a driver pipeline cache from `data` (what [`wgpu_pipeline_cache_data`]
+/// returned in an earlier run, or `None` to start empty) and compiles every
+/// later pipeline through it, so a warm cache skips most driver shader
+/// compilation. Only Vulkan has pipeline caches: elsewhere this does nothing.
+/// Only the first call has an effect. Returns whether the cache is in use.
+pub fn use_wgpu_pipeline_cache(device: &RenderDevice, data: Option<&[u8]>) -> bool {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE)
+        || WGPU_PIPELINE_CACHE.get().is_some()
+    {
+        return false;
+    }
+    // SAFETY: with `fallback`, wgpu checks the data's header (backend, adapter,
+    // driver and a hash of the contents) and starts empty when it does not
+    // match, so stale or damaged data from an earlier run is not used.
+    let cache = unsafe {
+        device
+            .wgpu_device()
+            .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("pipeline cache"),
+                data,
+                fallback: true,
+            })
+    };
+    WGPU_PIPELINE_CACHE.set(cache).is_ok()
+}
+
+/// The cache's current contents, to pass to [`use_wgpu_pipeline_cache`] in a
+/// later run. `None` when no cache is in use.
+pub fn wgpu_pipeline_cache_data() -> Option<Vec<u8>> {
+    WGPU_PIPELINE_CACHE.get()?.get_data()
+}
+
+/// A file name for this adapter's pipeline cache data, from
+/// [`wgpu::util::pipeline_cache_key`]. `None` where there are no caches.
+pub fn wgpu_pipeline_cache_key(adapter: &wgpu::AdapterInfo) -> Option<String> {
+    wgpu::util::pipeline_cache_key(adapter)
 }
 
 fn notify_compile_observer(
