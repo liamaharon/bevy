@@ -831,17 +831,22 @@ static WGPU_PIPELINE_CACHE: OnceLock<wgpu::PipelineCache> = OnceLock::new();
 /// Makes a driver pipeline cache from `data` (what [`wgpu_pipeline_cache_data`]
 /// returned in an earlier run, or `None` to start empty) and compiles every
 /// later pipeline through it, so a warm cache skips most driver shader
-/// compilation. Only Vulkan has pipeline caches: elsewhere this does nothing.
-/// Only the first call has an effect. Returns whether the cache is in use.
-pub fn use_wgpu_pipeline_cache(device: &RenderDevice, data: Option<&[u8]>) -> bool {
+/// compilation. Does nothing without [`wgpu::Features::PIPELINE_CACHE`], or
+/// after a cache is in use. Returns whether this call put one in use.
+///
+/// # Safety
+///
+/// `data` must be what [`wgpu_pipeline_cache_data`] returned, unchanged: wgpu
+/// checks its header (backend, adapter, driver and length) and starts empty
+/// when it doesn't match this device, but passes the rest to the driver
+/// unchecked.
+pub unsafe fn use_wgpu_pipeline_cache(device: &RenderDevice, data: Option<&[u8]>) -> bool {
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE)
         || WGPU_PIPELINE_CACHE.get().is_some()
     {
         return false;
     }
-    // SAFETY: with `fallback`, wgpu checks the data's header (backend, adapter,
-    // driver and a hash of the contents) and starts empty when it does not
-    // match, so stale or damaged data from an earlier run is not used.
+    // SAFETY: the caller passes data an earlier cache produced.
     let cache = unsafe {
         device
             .wgpu_device()
