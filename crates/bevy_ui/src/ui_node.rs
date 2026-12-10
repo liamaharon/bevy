@@ -2405,6 +2405,7 @@ impl Default for Outline {
 
 /// The calculated clip of the node
 #[derive(Component, Default, Copy, Clone, Debug, Reflect)]
+#[component(storage = "SparseSet")]
 #[reflect(Component, Default, Debug, Clone)]
 pub struct CalculatedClip {
     /// The rect of the clip
@@ -2446,6 +2447,7 @@ pub struct ZIndex(pub i32);
 ///
 /// If two Nodes have the same `GlobalZIndex`, the node with the greater [`ZIndex`] will be drawn on top.
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq, Reflect)]
+#[component(storage = "SparseSet")]
 #[reflect(Component, Default, Debug, PartialEq, Clone)]
 pub struct GlobalZIndex(pub i32);
 
