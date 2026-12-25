@@ -810,6 +810,7 @@ pub struct ViewTarget {
 /// passes go in one submission, which already waits on the swapchain image for
 /// the copy, so drawing into it earlier adds no wait.
 #[derive(Component, ExtractComponent, Clone, Copy, Default, Debug)]
+#[extract_app(RenderApp)]
 pub struct DirectOutput;
 
 /// Contains [`OutputColorAttachment`] used for each target present on any view in the current

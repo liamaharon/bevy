@@ -51,6 +51,7 @@ pub const CORE_2D_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 /// covers can skip shading them without anything it draws changing. Clamped
 /// to the target; a rect with no pixels in the target is ignored.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, ExtractComponent)]
+#[extract_app(RenderApp)]
 pub struct MainPassScissor(pub bevy_math::URect);
 
 impl MainPassScissor {
