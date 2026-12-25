@@ -1,10 +1,10 @@
-import bevy_render::view::View;
+@if(!SHADOW_BAKE) import bevy_render::view::View;
 import bevy_render::globals::Globals;
 
 const PI: f32 = 3.14159265358979323846;
 const SAMPLES: u32 = constants::SHADOW_SAMPLES;
 
-@group(0) @binding(0) var<uniform> view: View;
+@if(!SHADOW_BAKE) @group(0) @binding(0) var<uniform> view: View;
 
 struct BoxShadowVertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -74,6 +74,10 @@ fn vertex(
     @location(7) bounds: vec2<f32>,
 ) -> BoxShadowVertexOutput {
     var out: BoxShadowVertexOutput;
+    // Baking: the quad covers the whole bake texture, uv (0, 0) at its top left.
+    @if(SHADOW_BAKE)
+    out.position = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    @else
     out.position = view.clip_from_world * vec4(vertex_position, 1.0);
     out.point = (uv.xy - 0.5) * bounds;
     out.color = vertex_color;
@@ -88,5 +92,9 @@ fn fragment(
     in: BoxShadowVertexOutput,
 ) -> @location(0) vec4<f32> {
     let g = in.color.a * roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, max(in.blur, 0.01), in.radius_x);
+    // Baking: the vertex colour is white, so `g` is the coverage itself.
+    @if(SHADOW_BAKE)
+    return vec4(g, 0.0, 0.0, 1.0);
+    @else
     return vec4(in.color.rgb, g);
 }
