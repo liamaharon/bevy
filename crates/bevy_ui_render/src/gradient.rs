@@ -758,7 +758,9 @@ pub fn queue_gradient(
                 sort_key: FloatOrd(
                     gradient.stack_index as f32
                         + match gradient.node_type {
-                            NodeType::Rect | NodeType::Inverted => stack_z_offsets::GRADIENT,
+                            NodeType::Rect | NodeType::Slice | NodeType::Inverted => {
+                                stack_z_offsets::GRADIENT
+                            }
                             NodeType::Border(_) => stack_z_offsets::BORDER_GRADIENT,
                         },
                 ),

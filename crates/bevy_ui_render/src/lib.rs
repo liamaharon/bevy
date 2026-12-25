@@ -368,6 +368,9 @@ pub struct ExtractedUiNode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NodeType {
     Rect,
+    /// A piece of a sliced or tiled image: a plain rectangle whose edges are not faded, as the
+    /// slice shader never faded the pieces it drew.
+    Slice,
     Inverted,
     Border(u32), // shader flags
 }
@@ -392,6 +395,23 @@ pub enum ExtractedUiItem {
         /// The color, position, and UV rect of each glyph.
         glyphs: Vec<ExtractedGlyph>,
     },
+}
+
+impl ExtractedUiItem {
+    /// Whether this item is a rectangle with no corner radius and no border, which draws with
+    /// the plain pipeline ([`UiPipelineKey::plain`]).
+    fn is_plain(&self) -> bool {
+        match self {
+            Self::Glyphs { .. } => true,
+            Self::Node {
+                node_type: NodeType::Rect | NodeType::Slice,
+                border_radius,
+                border,
+                ..
+            } => *border_radius == ResolvedBorderRadius::ZERO && *border == BorderRect::ZERO,
+            Self::Node { .. } => false,
+        }
+    }
 }
 
 pub struct ExtractedGlyph {
@@ -2071,6 +2091,8 @@ pub mod shader_flags {
     pub const BORDER_BOTTOM: u32 = 2048;
     pub const BORDER_ALL: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
     pub const INVERT: u32 = 4096;
+    /// Plain rectangles only: no fade at the edges.
+    pub const SHARP: u32 = 8192;
 }
 
 pub fn queue_uinodes(
@@ -2100,18 +2122,21 @@ pub fn queue_uinodes(
                             transparent_render_phases
                                 .get_mut(&view.retained_view_entity)
                                 .map(|transparent_phase| {
-                                    let pipeline = pipelines.specialize(
-                                        &pipeline_cache,
-                                        &ui_pipeline,
-                                        UiPipelineKey {
-                                            target_format: view.target_format,
-                                            anti_alias: matches!(
-                                                ui_anti_alias,
-                                                None | Some(UiAntiAlias::On)
-                                            ),
-                                        },
-                                    );
-                                    (pipeline, transparent_phase)
+                                    let [rounded, plain] = [false, true].map(|plain| {
+                                        pipelines.specialize(
+                                            &pipeline_cache,
+                                            &ui_pipeline,
+                                            UiPipelineKey {
+                                                target_format: view.target_format,
+                                                anti_alias: matches!(
+                                                    ui_anti_alias,
+                                                    None | Some(UiAntiAlias::On)
+                                                ),
+                                                plain,
+                                            },
+                                        )
+                                    });
+                                    (rounded, plain, transparent_phase)
                                 })
                         })
                 },
@@ -2119,13 +2144,17 @@ pub fn queue_uinodes(
             current_camera_entity = *extracted_camera_entity;
         }
 
-        let Some((pipeline, transparent_phase)) = current_phase.as_mut() else {
+        let Some((rounded, plain, transparent_phase)) = current_phase.as_mut() else {
             continue;
         };
         for (render_entity, extracted_uinode) in extracted_sub_uinodes.iter() {
             transparent_phase.add_transient(TransparentUi {
                 draw_function,
-                pipeline: *pipeline,
+                pipeline: if extracted_uinode.item.is_plain() {
+                    *plain
+                } else {
+                    *rounded
+                },
                 entity: (*render_entity, *main_entity),
                 sort_key: FloatOrd(extracted_uinode.z_order),
                 // batch_range will be calculated in prepare_uinodes
@@ -2188,6 +2217,9 @@ pub fn prepare_uinodes(
         for ui_phase in phases.values_mut() {
             let mut batch_item_index = 0;
             let mut batch_image_handle = None;
+            // A batch draws with its first item's pipeline, so a plain and a
+            // rounded item never share one.
+            let mut batch_pipeline = None;
 
             for item_index in 0..ui_phase.items.len() {
                 let item = &mut ui_phase.items[item_index];
@@ -2204,16 +2236,19 @@ pub fn prepare_uinodes(
                 // We'll extend it as we accumulate items into this batch.
                 item.batch_range = (item_index as u32)..(item_index as u32);
 
+                let item_pipeline = item.pipeline;
                 let mut existing_batch = batches.last_mut();
 
                 if batch_image_handle.is_none()
                     || existing_batch.is_none()
+                    || batch_pipeline != Some(item_pipeline)
                     || (batch_image_handle != Some(AssetId::default())
                         && extracted_uinode.image != AssetId::default()
                         && batch_image_handle != Some(extracted_uinode.image))
                 {
                     if let Some(gpu_image) = gpu_images.get(extracted_uinode.image) {
                         batch_item_index = item_index;
+                        batch_pipeline = Some(item_pipeline);
                         batch_image_handle = Some(extracted_uinode.image);
 
                         let new_batch = UiBatch {
@@ -2325,6 +2360,9 @@ pub fn prepare_uinodes(
                             }
                             NodeType::Inverted => {
                                 flags |= INVERT;
+                            }
+                            NodeType::Slice => {
+                                flags |= shader_flags::SHARP;
                             }
                             _ => {}
                         }

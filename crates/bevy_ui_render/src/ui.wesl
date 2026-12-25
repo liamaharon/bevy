@@ -10,6 +10,8 @@ const BORDER_RIGHT: u32 = 1024u;
 const BORDER_BOTTOM: u32 = 2048u;
 const BORDER_ANY: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
 const INVERT: u32 = 4096u;
+// Plain rectangles only: no fade at the edges.
+const SHARP: u32 = 8192u;
 
 fn enabled(flags: u32, mask: u32) -> bool {
     return (flags & mask) != 0u;
@@ -23,8 +25,8 @@ struct VertexOutput {
 
     @location(2) @interpolate(flat) size: vec2<f32>,
     @location(3) @interpolate(flat) flags: u32,
-    @location(4) @interpolate(flat) radius_x: vec4<f32>,
-    @location(5) @interpolate(flat) border: vec4<f32>,
+    @if(!PLAIN_RECT) @location(4) @interpolate(flat) radius_x: vec4<f32>,
+    @if(!PLAIN_RECT) @location(5) @interpolate(flat) border: vec4<f32>,
 
     /// Position relative to the center of the rectangle.
     @location(7) point: vec2<f32>,
@@ -52,9 +54,11 @@ fn vertex(
     out.position = view.clip_from_world * vec4(vertex_position, 1.0);
     out.color = vertex_color;
     out.flags = flags;
+    @if(!PLAIN_RECT)
     out.radius_x = radius_x;
-    out.size = size;
+    @if(!PLAIN_RECT)
     out.border = border;
+    out.size = size;
     out.point = point;
 
     return out;
@@ -225,6 +229,27 @@ fn draw_uinode_background(
     return vec4(color.rgb, saturate(color.a * t));
 }
 
+// An image, glyph or flat fill with no corner radius and no border: what
+// `draw_uinode_background` computes for it, without the rounded-box and
+// border maths that reduce to this at radius and inset zero.
+@if(PLAIN_RECT)
+@fragment
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    let texture_color = textureSample(sprite_texture, sprite_sampler, in.uv);
+    let color = select(in.color, in.color * texture_color, enabled(in.flags, TEXTURED));
+    // `sd_rounded_box` with every radius zero.
+    let q = abs(in.point) - 0.5 * in.size;
+    let distance = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
+    // A slice of an image is drawn whole: the rasterizer alone decides its
+    // pixels, so neighbouring slices meet without a faded seam.
+    @if(ANTI_ALIAS)
+    let t = select(antialias(distance), 1.0, enabled(in.flags, SHARP));
+    @else
+    let t = 1.0 - step(0.0, distance);
+    return vec4(color.rgb, saturate(color.a * t));
+}
+
+@if(!PLAIN_RECT)
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let texture_color = textureSample(sprite_texture, sprite_sampler, in.uv);
