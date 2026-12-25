@@ -591,6 +591,7 @@ mod tests {
     #[test]
     fn fixed_node_opens_new_clipping_context() {
         let mut app = App::new();
+        app.init_resource::<crate::layout::ui_surface::UiSurface>();
         app.add_systems(bevy_app::Update, update_clipping_system);
 
         let grandchild = app.world_mut().spawn(Node::default()).id();
@@ -637,6 +638,7 @@ mod tests {
     #[test]
     fn override_clip_opens_new_clipping_context() {
         let mut app = App::new();
+        app.init_resource::<crate::layout::ui_surface::UiSurface>();
         app.add_systems(bevy_app::Update, update_clipping_system);
 
         let grandchild = app.world_mut().spawn(Node::default()).id();
