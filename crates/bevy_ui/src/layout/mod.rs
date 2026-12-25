@@ -11,7 +11,7 @@ use bevy_ecs::{
     entity::{Entity, EntityHashSet},
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
-    query::{Added, Has, With},
+    query::{Added, Changed, Has, Or, With},
     system::{Query, Res, ResMut},
     world::Ref,
 };
@@ -100,7 +100,68 @@ pub fn sync_font_size_to_em_size(
     }
 }
 
+/// Nodes whose geometry inputs outside the layout tree changed: their
+/// scroll position, outline or rounding, or their place in the hierarchy.
+/// (A changed transform only moves the node and its descendants; see
+/// [`detect_ui_geometry_inputs`].)
+pub type UiGeometryInputsChanged<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<Node>,
+        Or<(
+            Changed<ScrollPosition>,
+            Changed<Outline>,
+            Changed<LayoutConfig>,
+            Changed<IgnoreScroll>,
+            Changed<Children>,
+            Changed<ChildOf>,
+        )>,
+    ),
+>;
+
+/// Notes for [`ui_layout_system`] that a geometry input outside the layout
+/// tree changed or was removed since its last run, and which nodes' children
+/// changed. Runs just before it, in [`UiSystems::Layout`](crate::UiSystems::Layout).
+pub fn detect_ui_geometry_inputs(
+    mut ui_surface: ResMut<UiSurface>,
+    geometry_inputs_changed: UiGeometryInputsChanged,
+    children_changed: Query<Entity, (With<Node>, Changed<Children>)>,
+    transforms_changed: Query<Entity, (With<Node>, Changed<UiTransform>)>,
+    mut removed_child_ofs: RemovedComponents<ChildOf>,
+    mut removed_scroll_positions: RemovedComponents<ScrollPosition>,
+    mut removed_ignore_scrolls: RemovedComponents<IgnoreScroll>,
+    mut removed_layout_configs: RemovedComponents<LayoutConfig>,
+    mut removed_outlines: RemovedComponents<Outline>,
+    nodes: Query<(), With<Node>>,
+) {
+    // Only a node that is still one: a despawned node's `Node` removal
+    // reaches layout itself, and every other entity (a despawned map piece's
+    // `ChildOf`, say) is no layout input.
+    let removed = removed_child_ofs
+        .read()
+        .chain(removed_scroll_positions.read())
+        .chain(removed_ignore_scrolls.read())
+        .chain(removed_layout_configs.read())
+        .chain(removed_outlines.read())
+        .filter(|entity| nodes.contains(*entity))
+        .count();
+    if removed > 0 || !geometry_inputs_changed.is_empty() {
+        ui_surface.geometry_inputs_changed = true;
+    }
+    ui_surface.children_changed.extend(children_changed.iter());
+    ui_surface
+        .transforms_changed
+        .extend(transforms_changed.iter());
+}
+
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
+///
+/// A frame on which no layout input changed (no node, content size, font size,
+/// render target, hierarchy or geometry input, see [`detect_ui_geometry_inputs`])
+/// skips the layout and geometry passes: they would write the values every
+/// node already holds.
 pub fn ui_layout_system(
     mut ui_surface: ResMut<UiSurface>,
     ui_root_node_query: UiRootNodes,
@@ -142,6 +203,10 @@ pub fn ui_layout_system(
         Query<(), With<GhostNode>>,
     ),
 ) {
+    let mut layout_inputs_changed = core::mem::take(&mut ui_surface.geometry_inputs_changed);
+    let detected_children_changed = core::mem::take(&mut ui_surface.children_changed);
+    let transforms_changed = core::mem::take(&mut ui_surface.transforms_changed);
+
     // `Val::Rem` resolves from rem size so need to recalc when this changes
     let rem_size_changed = rem_size.is_changed();
 
@@ -165,6 +230,7 @@ pub fn ui_layout_system(
                 }
                 let measure = content_size.bypass_change_detection().measure.take();
                 ui_surface.upsert_node(&layout_context, entity, &node, measure);
+                layout_inputs_changed = true;
             }
         },
     );
@@ -173,6 +239,9 @@ pub fn ui_layout_system(
     #[cfg(not(feature = "ghost_nodes"))]
     {
         for entity in removed_children.read() {
+            // Only a node the layout holds: any other entity's children (a
+            // map piece's, say) are no layout input.
+            layout_inputs_changed |= ui_surface.entity_to_taffy.contains_key(&entity);
             ui_surface.try_remove_children(entity);
         }
     }
@@ -185,12 +254,16 @@ pub fn ui_layout_system(
             .iter()
             .chain(removed_ghost_nodes.read())
         {
+            layout_inputs_changed = true;
             if let Some(parent) = ui_children.get_parent(entity) {
                 ui_surface.dirty_ghost_children_scratch.insert(parent);
             }
         }
 
         for entity in removed_children.read() {
+            // Only a node the layout holds: any other entity's children (a
+            // map piece's, say) are no layout input.
+            layout_inputs_changed |= ui_surface.entity_to_taffy.contains_key(&entity);
             ui_surface.try_remove_children(entity);
             if ghost_node_query.contains(entity)
                 && let Some(parent) = ui_children.get_parent(entity)
@@ -204,13 +277,36 @@ pub fn ui_layout_system(
     ui_surface.remove_entities(
         removed_nodes
             .read()
-            .filter(|entity| !node_query.contains(*entity)),
+            .filter(|entity| !node_query.contains(*entity))
+            .inspect(|_| layout_inputs_changed = true),
     );
 
     let fixed_node_changes = added_fixed_node_query
         .iter()
         .chain(removed_fixed_nodes.read())
         .collect::<EntityHashSet>();
+    layout_inputs_changed |= !fixed_node_changes.is_empty();
+
+    // Only transforms changed (an animated one, say): move those nodes and
+    // what they hold from the last layout, unless one is new to it.
+    if !layout_inputs_changed
+        && !transforms_changed.is_empty()
+        && !move_transformed_nodes(
+            &ui_surface,
+            &transforms_changed,
+            &ui_children,
+            &node_query,
+            &mut node_update_query,
+            *rem_size,
+        )
+    {
+        layout_inputs_changed = true;
+    }
+
+    if !layout_inputs_changed {
+        return;
+    }
+    ui_surface.clip_inputs_changed = true;
 
     for ui_root_entity in ui_root_node_query.iter().chain(fixed_nodes_query.iter()) {
         fn update_children_recursively(
@@ -219,9 +315,11 @@ pub fn ui_layout_system(
             added_node_query: &Query<(), Added<Node>>,
             fixed_nodes_query: &Query<Entity, (With<FixedNode>, With<ChildOf>)>,
             fixed_node_changes: &EntityHashSet,
+            detected_children_changed: &EntityHashSet,
             entity: Entity,
         ) {
             let children_changed = ui_children.is_changed(entity)
+                || detected_children_changed.contains(&entity)
                 || ui_children.iter_ui_children(entity).any(|child| {
                     added_node_query.contains(child) || fixed_node_changes.contains(&child)
                 });
@@ -250,6 +348,7 @@ pub fn ui_layout_system(
                     added_node_query,
                     fixed_nodes_query,
                     fixed_node_changes,
+                    detected_children_changed,
                     child,
                 );
             }
@@ -261,6 +360,7 @@ pub fn ui_layout_system(
             &added_node_query,
             &fixed_nodes_query,
             &fixed_node_changes,
+            &detected_children_changed,
             ui_root_entity,
         );
 
@@ -354,8 +454,9 @@ pub fn ui_layout_system(
                 .unwrap_or(parent_scroll_position);
 
             // The position of the center of the node relative to its top-left corner.
-            let local_center =
+            let local_center: Vec2 =
                 layout_location - effective_parent_scroll + 0.5 * (layout_size - parent_size);
+            ui_surface.local_centers.insert(entity, local_center);
 
             // only trigger change detection when the new values are different
             if node.size != layout_size
@@ -521,20 +622,144 @@ pub fn ui_layout_system(
     }
 }
 
+/// Moves the nodes whose transforms changed, and their descendants, from
+/// their centers in the last layout: what the layout's geometry pass would
+/// write for them when nothing else changed. False, having moved nothing,
+/// if one of them is new to the layout.
+fn move_transformed_nodes(
+    ui_surface: &UiSurface,
+    changed: &EntityHashSet,
+    ui_children: &UiChildren,
+    targets: &Query<(
+        Entity,
+        Ref<Node>,
+        Ref<EmSize>,
+        &mut ContentSize,
+        Ref<ComputedUiRenderTargetInfo>,
+    )>,
+    nodes: &mut Query<(
+        &mut ComputedNode,
+        &UiTransform,
+        &mut UiGlobalTransform,
+        &Node,
+        &EmSize,
+        Option<&LayoutConfig>,
+        Option<&Outline>,
+        Option<&ScrollPosition>,
+        Option<&IgnoreScroll>,
+        Has<FixedNode>,
+    )>,
+    rem_size: RemSize,
+) -> bool {
+    if changed
+        .iter()
+        .any(|entity| !ui_surface.local_centers.contains_key(entity))
+    {
+        return false;
+    }
+    fn move_subtree(
+        entity: Entity,
+        parent_transform: Affine2,
+        ui_surface: &UiSurface,
+        ui_children: &UiChildren,
+        targets: &Query<(
+            Entity,
+            Ref<Node>,
+            Ref<EmSize>,
+            &mut ContentSize,
+            Ref<ComputedUiRenderTargetInfo>,
+        )>,
+        nodes: &mut Query<(
+            &mut ComputedNode,
+            &UiTransform,
+            &mut UiGlobalTransform,
+            &Node,
+            &EmSize,
+            Option<&LayoutConfig>,
+            Option<&Outline>,
+            Option<&ScrollPosition>,
+            Option<&IgnoreScroll>,
+            Has<FixedNode>,
+        )>,
+        rem_size: RemSize,
+    ) {
+        let Some(&local_center) = ui_surface.local_centers.get(&entity) else {
+            return;
+        };
+        let Ok((_, _, _, _, target)) = targets.get(entity) else {
+            return;
+        };
+        let Ok((node, transform, mut global_transform, _, em_size, ..)) = nodes.get_mut(entity)
+        else {
+            return;
+        };
+        let mut local_transform = transform.compute_affine(
+            target.scale_factor,
+            node.size,
+            target.physical_size().as_vec2(),
+            *em_size,
+            rem_size,
+        );
+        local_transform.translation += local_center;
+        let moved = parent_transform * local_transform;
+        if moved != **global_transform {
+            *global_transform = moved.into();
+        }
+        for child in ui_children.iter_ui_children(entity) {
+            // A fixed node is laid out from its render target, not its parent.
+            if nodes.get(child).is_ok_and(|(.., is_fixed)| is_fixed) {
+                continue;
+            }
+            move_subtree(
+                child,
+                moved,
+                ui_surface,
+                ui_children,
+                targets,
+                nodes,
+                rem_size,
+            );
+        }
+    }
+    for &entity in changed {
+        let is_fixed = nodes.get(entity).is_ok_and(|(.., is_fixed)| is_fixed);
+        let parent_transform = ui_children
+            .get_parent(entity)
+            .filter(|_| !is_fixed)
+            .and_then(|parent| nodes.get(parent).ok())
+            .map_or(Affine2::IDENTITY, |(_, _, global_transform, ..)| {
+                global_transform.affine()
+            });
+        move_subtree(
+            entity,
+            parent_transform,
+            ui_surface,
+            ui_children,
+            targets,
+            nodes,
+            rem_size,
+        );
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use crate::sync_font_size_to_em_size;
     use crate::{
-        layout::{clipping::update_clipping_system, ui_surface::UiSurface},
+        layout::{
+            clipping::update_clipping_system, detect_ui_geometry_inputs, ui_surface::UiSurface,
+        },
         prelude::*,
         ui_layout_system,
+        ui_transform::UiGlobalTransform,
         update::propagate_ui_target_cameras,
-        ContentSize, LayoutContext,
+        CalculatedClip, ContentSize, LayoutContext,
     };
     use bevy_app::{App, HierarchyPropagatePlugin, PostUpdate, PropagateSet, TaskPoolPlugin};
     use bevy_camera::{Camera, Camera2d, ComputedCameraValues, RenderTargetInfo, Viewport};
     use bevy_ecs::{prelude::*, system::RunSystemOnce};
-    use bevy_math::{BVec2, Rect, UVec2, Vec2};
+    use bevy_math::{BVec2, Rect, Rot2, UVec2, Vec2};
     use bevy_platform::collections::HashMap;
     use bevy_text::TextFont;
     use bevy_transform::systems::mark_dirty_trees;
@@ -569,6 +794,7 @@ mod tests {
                 ApplyDeferred,
                 propagate_ui_target_cameras,
                 sync_font_size_to_em_size,
+                detect_ui_geometry_inputs,
                 ui_layout_system,
                 mark_dirty_trees,
                 sync_simple_transforms,
@@ -613,6 +839,443 @@ mod tests {
         ));
 
         app
+    }
+
+    fn global_translation(app: &App, entity: Entity) -> Vec2 {
+        app.world()
+            .get::<UiGlobalTransform>(entity)
+            .unwrap()
+            .affine()
+            .translation
+    }
+
+    /// A transform changed on a frame nothing else changed moves the node.
+    #[test]
+    fn a_ui_transform_change_on_a_clean_frame_moves_the_node() {
+        let mut app = setup_ui_test_app();
+        let node = app
+            .world_mut()
+            .spawn(Node {
+                width: Val::Px(10.),
+                height: Val::Px(10.),
+                ..default()
+            })
+            .id();
+        app.update();
+        app.update();
+        let settled = global_translation(&app, node);
+
+        app.world_mut()
+            .get_mut::<UiTransform>(node)
+            .unwrap()
+            .translation = Val2::px(20., 0.);
+        app.update();
+        assert_eq!(global_translation(&app, node), settled + Vec2::new(20., 0.));
+    }
+
+    /// A frame on which only a transform changed moves that node and its
+    /// descendants exactly where a full layout puts them.
+    #[test]
+    fn a_transform_only_frame_matches_a_full_layout() {
+        let mut app = setup_ui_test_app();
+        let world = app.world_mut();
+        let grandchild = world
+            .spawn((
+                Node {
+                    width: Val::Px(4.),
+                    height: Val::Px(4.),
+                    margin: UiRect::left(Val::Px(3.)),
+                    ..default()
+                },
+                UiTransform::from_rotation(Rot2::degrees(30.)),
+            ))
+            .id();
+        let child = world
+            .spawn(Node {
+                width: Val::Px(40.),
+                height: Val::Px(20.),
+                padding: UiRect::all(Val::Px(5.)),
+                ..default()
+            })
+            .add_child(grandchild)
+            .id();
+        let root = world
+            .spawn(Node {
+                width: Val::Px(200.),
+                height: Val::Px(80.),
+                padding: UiRect::left(Val::Px(7.)),
+                ..default()
+            })
+            .add_child(child)
+            .id();
+        app.update();
+        app.update();
+
+        let moved = UiTransform {
+            translation: Val2::px(11., -3.),
+            scale: Vec2::new(1.5, 0.5),
+            rotation: Rot2::degrees(15.),
+        };
+        *app.world_mut().get_mut::<UiTransform>(child).unwrap() = moved;
+        app.update();
+        let globals = |app: &App| {
+            [root, child, grandchild].map(|entity| {
+                app.world()
+                    .get::<UiGlobalTransform>(entity)
+                    .unwrap()
+                    .affine()
+            })
+        };
+        let partial = globals(&app);
+
+        // The same transform, laid out in full.
+        app.world_mut()
+            .resource_mut::<UiSurface>()
+            .geometry_inputs_changed = true;
+        app.update();
+        let full = globals(&app);
+        for (partial, full) in partial.iter().zip(full) {
+            assert!(partial.abs_diff_eq(full, 1e-4), "{partial:?} != {full:?}");
+        }
+        assert_ne!(partial[1], partial[0], "moved");
+    }
+
+    /// A test app that also clips, and a clipping node (at 100, 0) holding
+    /// two leaves.
+    fn setup_clipping_test_app() -> (App, [Entity; 3]) {
+        let mut app = setup_ui_test_app();
+        let world = app.world_mut();
+        let leaf = || Node {
+            width: Val::Px(10.),
+            height: Val::Px(10.),
+            ..default()
+        };
+        let a = world.spawn(leaf()).id();
+        let b = world.spawn(leaf()).id();
+        let clip = world
+            .spawn(Node {
+                width: Val::Px(50.),
+                height: Val::Px(40.),
+                overflow: Overflow::clip(),
+                ..default()
+            })
+            .add_children(&[a, b])
+            .id();
+        world
+            .spawn(Node {
+                width: Val::Px(500.),
+                height: Val::Px(100.),
+                padding: UiRect::left(Val::Px(100.)),
+                ..default()
+            })
+            .add_child(clip);
+        app.update();
+        app.update();
+        (app, [clip, a, b])
+    }
+
+    /// The clip an entity inherits from its one clipping ancestor, in world space.
+    fn clip_of(app: &App, entity: Entity) -> Rect {
+        let clip = app.world().get::<CalculatedClip>(entity).unwrap();
+        let [clip] = clip.rects().unwrap() else {
+            panic!("one clipping ancestor, not {clip:?}");
+        };
+        let world_from_clip = clip.world_to_clip_local.inverse();
+        Rect::from_corners(
+            world_from_clip.transform_point2(clip.rect.min),
+            world_from_clip.transform_point2(clip.rect.max),
+        )
+    }
+
+    /// Moving a clipping node by its transform alone (no layout) moves the
+    /// clip of what it holds.
+    #[test]
+    fn a_transform_only_move_of_a_clipping_node_moves_its_clip() {
+        let (mut app, [clip, a, b]) = setup_clipping_test_app();
+        let settled = clip_of(&app, a);
+        assert_eq!(
+            settled,
+            Rect::from_center_size(global_translation(&app, clip), Vec2::new(50., 40.))
+        );
+
+        app.world_mut()
+            .get_mut::<UiTransform>(clip)
+            .unwrap()
+            .translation = Val2::px(20., 5.);
+        app.update();
+        let offset = Vec2::new(20., 5.);
+        for leaf in [a, b] {
+            let moved = clip_of(&app, leaf);
+            assert_eq!(moved.min, settled.min + offset);
+            assert_eq!(moved.max, settled.max + offset);
+        }
+    }
+
+    /// A node placed after layout by something other than layout (a popover,
+    /// say) still moves the clip of what it holds.
+    #[test]
+    fn a_clipping_node_placed_after_layout_moves_its_clip() {
+        let (mut app, [_, a, _]) = setup_clipping_test_app();
+        let settled = clip_of(&app, a);
+        fn place(mut transforms: Query<&mut UiGlobalTransform, With<Children>>) {
+            for mut transform in &mut transforms {
+                if transform.translation.x < 150. {
+                    *transform = UiGlobalTransform::from_xy(
+                        transform.translation.x + 30.,
+                        transform.translation.y,
+                    );
+                }
+            }
+        }
+        // Only the clipping node (at 125) has children and sits left of 150.
+        app.add_systems(
+            PostUpdate,
+            place.after(ui_layout_system).before(update_clipping_system),
+        );
+        app.update();
+        let moved = clip_of(&app, a);
+        assert_eq!(moved.min, settled.min + Vec2::new(30., 0.));
+    }
+
+    /// Moving a node that clips nothing by its transform alone runs no
+    /// clipping: no clip can have changed.
+    #[test]
+    fn a_transform_only_move_of_a_leaf_skips_clipping() {
+        let (mut app, [clip, a, b]) = setup_clipping_test_app();
+        let settled = clip_of(&app, b);
+        *app.world_mut()
+            .get_mut::<CalculatedClip>(b)
+            .unwrap()
+            .bypass_change_detection() = CalculatedClip::FullyClipped;
+
+        let before = global_translation(&app, a);
+        app.world_mut()
+            .get_mut::<UiTransform>(a)
+            .unwrap()
+            .translation = Val2::px(7., 0.);
+        app.update();
+        assert_eq!(global_translation(&app, a), before + Vec2::new(7., 0.));
+        assert_eq!(
+            app.world().get::<CalculatedClip>(b),
+            Some(&CalculatedClip::FullyClipped),
+            "clipping skipped"
+        );
+
+        // Moving the clipping node does run it.
+        app.world_mut()
+            .get_mut::<UiTransform>(clip)
+            .unwrap()
+            .translation = Val2::px(1., 0.);
+        app.update();
+        assert_eq!(clip_of(&app, b).min, settled.min + Vec2::new(1., 0.));
+    }
+
+    /// A fixed node is placed from its render target, so moving it, or its
+    /// parent, by a transform alone puts it where a full layout does.
+    #[test]
+    fn a_transform_only_frame_keeps_fixed_nodes_out_of_their_parent() {
+        let mut app = setup_ui_test_app();
+        let world = app.world_mut();
+        let fixed = world
+            .spawn((
+                Node {
+                    width: Val::Px(10.),
+                    height: Val::Px(10.),
+                    ..default()
+                },
+                FixedNode,
+            ))
+            .id();
+        let parent = world
+            .spawn(Node {
+                width: Val::Px(50.),
+                height: Val::Px(40.),
+                margin: UiRect::left(Val::Px(100.)),
+                ..default()
+            })
+            .add_child(fixed)
+            .id();
+        app.update();
+        app.update();
+        let settled = global_translation(&app, fixed);
+        let parent_settled = global_translation(&app, parent);
+
+        let move_x = |app: &mut App, entity: Entity, x: f32| {
+            app.world_mut()
+                .get_mut::<UiTransform>(entity)
+                .unwrap()
+                .translation = Val2::px(x, 0.);
+            app.update();
+        };
+        move_x(&mut app, parent, 30.);
+        assert_eq!(global_translation(&app, fixed), settled);
+        assert_eq!(
+            global_translation(&app, parent),
+            parent_settled + Vec2::new(30., 0.)
+        );
+        move_x(&mut app, fixed, 5.);
+        let partial = global_translation(&app, fixed);
+        assert_eq!(partial, settled + Vec2::new(5., 0.));
+
+        app.world_mut()
+            .resource_mut::<UiSurface>()
+            .geometry_inputs_changed = true;
+        app.update();
+        assert_eq!(global_translation(&app, fixed), partial);
+    }
+
+    /// Becoming fixed, and no longer being fixed, both lay out again on a
+    /// frame nothing else changed, and drop or restore the inherited clip.
+    #[test]
+    fn a_fixed_node_change_on_a_clean_frame_lays_out_and_clips_again() {
+        let (mut app, [_, a, _]) = setup_clipping_test_app();
+        let settled = global_translation(&app, a);
+        assert!(app.world().get::<CalculatedClip>(a).is_some());
+
+        app.world_mut().entity_mut(a).insert(FixedNode);
+        app.update();
+        assert_ne!(global_translation(&app, a), settled);
+        assert!(app.world().get::<CalculatedClip>(a).is_none());
+
+        app.world_mut().entity_mut(a).remove::<FixedNode>();
+        app.update();
+        assert_eq!(global_translation(&app, a), settled);
+        assert!(app.world().get::<CalculatedClip>(a).is_some());
+    }
+
+    /// Removing a scroll position (a geometry input outside the layout tree)
+    /// moves the scrolled child back.
+    #[test]
+    fn a_removed_scroll_position_moves_the_child_back() {
+        let mut app = setup_ui_test_app();
+        let world = app.world_mut();
+        let child = world
+            .spawn(Node {
+                width: Val::Px(10.),
+                height: Val::Px(200.),
+                ..default()
+            })
+            .id();
+        let root = world
+            .spawn((
+                Node {
+                    width: Val::Px(10.),
+                    height: Val::Px(50.),
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                ScrollPosition(Vec2::new(0., 30.)),
+            ))
+            .add_child(child)
+            .id();
+        app.update();
+        app.update();
+        let scrolled = global_translation(&app, child);
+
+        app.world_mut().entity_mut(root).remove::<ScrollPosition>();
+        app.update();
+        assert_eq!(
+            global_translation(&app, child),
+            scrolled + Vec2::new(0., 30.)
+        );
+    }
+
+    /// Despawning an entity outside the UI (a map piece's child, say) is no
+    /// layout input.
+    #[test]
+    fn a_despawn_outside_the_ui_leaves_layout_clean() {
+        #[derive(Resource, Default)]
+        struct Detected(bool);
+        fn record(ui_surface: Res<UiSurface>, mut detected: ResMut<Detected>) {
+            detected.0 = ui_surface.geometry_inputs_changed;
+        }
+
+        let mut app = setup_ui_test_app();
+        app.init_resource::<Detected>();
+        app.add_systems(
+            PostUpdate,
+            record
+                .after(detect_ui_geometry_inputs)
+                .before(ui_layout_system),
+        );
+        let world = app.world_mut();
+        world.spawn(Node::default());
+        let parent = world.spawn_empty().id();
+        let child = world.spawn(ChildOf(parent)).id();
+        app.update();
+        app.update();
+        assert!(!app.world().resource::<Detected>().0, "settled");
+
+        app.world_mut().despawn(child);
+        app.update();
+        assert!(!app.world().resource::<Detected>().0, "despawned outside");
+
+        // Nor does layout itself run: a node's size, put wrong, stays so.
+        let node = app
+            .world_mut()
+            .query_filtered::<Entity, With<Node>>()
+            .single(app.world())
+            .unwrap();
+        let other = app.world_mut().spawn_empty().id();
+        let other_child = app.world_mut().spawn(ChildOf(other)).id();
+        app.update();
+        app.update();
+        app.world_mut()
+            .get_mut::<ComputedNode>(node)
+            .unwrap()
+            .bypass_change_detection()
+            .size = Vec2::splat(-1.);
+        app.world_mut().despawn(other_child);
+        app.update();
+        assert_eq!(
+            app.world().get::<ComputedNode>(node).unwrap().size,
+            Vec2::splat(-1.),
+            "layout skipped"
+        );
+    }
+
+    /// Children reordered after the change detection ran but before layout,
+    /// on a frame layout skips, still reach the layout tree on the next.
+    #[test]
+    fn children_reordered_between_detection_and_layout_reach_the_tree() {
+        #[derive(Resource, Default)]
+        struct Reorder(Option<(Entity, Entity)>);
+        fn reorder(mut reorder: ResMut<Reorder>, mut commands: Commands) {
+            if let Some((parent, child)) = reorder.0.take() {
+                commands.entity(parent).insert_children(0, &[child]);
+            }
+        }
+
+        let mut app = setup_ui_test_app();
+        app.init_resource::<Reorder>();
+        app.add_systems(
+            PostUpdate,
+            reorder
+                .after(detect_ui_geometry_inputs)
+                .before(ui_layout_system),
+        );
+        let world = app.world_mut();
+        let a = world.spawn(Node::default()).id();
+        let b = world.spawn(Node::default()).id();
+        let root = world.spawn(Node::default()).add_children(&[a, b]).id();
+        app.update();
+        app.update();
+
+        app.world_mut().resource_mut::<Reorder>().0 = Some((root, b));
+        app.update();
+        app.update();
+        let world = app.world();
+        assert_eq!(
+            world.get::<Children>(root).unwrap().to_vec(),
+            vec![b, a],
+            "reordered"
+        );
+        let ui_surface = world.resource::<UiSurface>();
+        let taffy = |entity: Entity| ui_surface.entity_to_taffy[&entity].id;
+        assert_eq!(
+            ui_surface.taffy.children(taffy(root)).unwrap(),
+            vec![taffy(b), taffy(a)]
+        );
     }
 
     #[test]

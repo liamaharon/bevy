@@ -5,7 +5,6 @@ use taffy::NodeId;
 use taffy::{Style, TaffyTree, TraversePartialTree};
 use thiserror::Error;
 
-#[cfg(feature = "ghost_nodes")]
 use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::{
     entity::{Entity, EntityHashMap},
@@ -72,6 +71,26 @@ pub struct UiSurface {
     taffy_children_scratch: Vec<NodeId>,
     #[cfg(feature = "ghost_nodes")]
     pub(super) dirty_ghost_children_scratch: EntityHashSet,
+    /// Set by [`super::detect_ui_geometry_inputs`] when a geometry input
+    /// outside the layout tree changed; taken by the next layout.
+    pub(super) geometry_inputs_changed: bool,
+    /// Nodes [`super::detect_ui_geometry_inputs`] saw with changed children
+    /// since the last layout, so a change it saw that layout's own change
+    /// ticks have already passed (made between the two, on a frame layout
+    /// skipped) still updates their children.
+    pub(super) children_changed: EntityHashSet,
+    /// Nodes [`super::detect_ui_geometry_inputs`] saw with a changed
+    /// [`UiTransform`](crate::UiTransform) since the last layout.
+    pub(super) transforms_changed: EntityHashSet,
+    /// Each node's center relative to its parent's transform, from the last
+    /// full layout: a frame on which only transforms changed moves the nodes
+    /// from it, without laying anything out.
+    pub(super) local_centers: EntityHashMap<Vec2>,
+    /// Set by each full layout, taken by
+    /// [`update_clipping_system`](crate::update::update_clipping_system):
+    /// layout writes geometry a clip reads without marking it changed (a
+    /// node's border, padding and scrollbar size).
+    pub(crate) clip_inputs_changed: bool,
 }
 
 fn _assert_send_sync_ui_surface_impl_safe() {
@@ -106,6 +125,11 @@ impl Default for UiSurface {
             taffy_children_scratch: Vec::new(),
             #[cfg(feature = "ghost_nodes")]
             dirty_ghost_children_scratch: EntityHashSet::new(),
+            geometry_inputs_changed: true,
+            children_changed: EntityHashSet::new(),
+            transforms_changed: EntityHashSet::new(),
+            local_centers: EntityHashMap::default(),
+            clip_inputs_changed: true,
         }
     }
 }
@@ -299,6 +323,7 @@ impl UiSurface {
                 }
             }
             self.root_entity_to_viewport_node.remove(&entity);
+            self.local_centers.remove(&entity);
         }
     }
 

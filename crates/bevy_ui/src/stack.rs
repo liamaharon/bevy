@@ -64,7 +64,48 @@ pub fn ui_stack_system(
     ui_children: UiChildren,
     zindex_query: Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
     mut update_query: Query<&mut ComputedStackIndex>,
+    stack_inputs_changed: Query<
+        (),
+        (
+            With<ComputedStackIndex>,
+            Or<(
+                // A node's stack index arrives with it.
+                Added<crate::Node>,
+                Changed<ZIndex>,
+                Changed<GlobalZIndex>,
+                Changed<Children>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    mut removed: (
+        RemovedComponents<ComputedStackIndex>,
+        RemovedComponents<ZIndex>,
+        RemovedComponents<GlobalZIndex>,
+        RemovedComponents<ChildOf>,
+        RemovedComponents<Children>,
+        RemovedComponents<crate::Node>,
+    ),
+    nodes: Query<(), With<crate::Node>>,
 ) {
+    // Nothing that orders the stack changed: it would come out the same. A
+    // removal from an entity that is not (or no longer) a node is no stack
+    // input (a despawned map piece's `ChildOf`, say); a despawned node's
+    // `Node` and stack index removals are.
+    let removed_any = removed.0.read().count()
+        + removed.5.read().count()
+        + removed
+            .1
+            .read()
+            .chain(removed.2.read())
+            .chain(removed.3.read())
+            .chain(removed.4.read())
+            .filter(|entity| nodes.contains(*entity))
+            .count()
+        > 0;
+    if !removed_any && stack_inputs_changed.is_empty() && !ui_stack.uinodes.is_empty() {
+        return;
+    }
     stack_root_order.clear();
     for (order, partition) in ui_stack.partition.iter().enumerate() {
         stack_root_order.insert(ui_stack.uinodes[partition.start], order);
@@ -182,7 +223,12 @@ mod tests {
         world::{CommandQueue, World},
     };
 
-    use crate::{GlobalZIndex, Node, UiStack, ZIndex};
+    use bevy_math::Vec2;
+
+    use crate::{
+        ComputedNode, GlobalZIndex, Node, UiGlobalTransform, UiStack, UiTransform, Val, Val2,
+        ZIndex,
+    };
 
     use super::ui_stack_system;
 
@@ -466,5 +512,49 @@ mod tests {
         schedule.run(&mut world);
 
         assert_eq!(uinodes, world.resource::<UiStack>().uinodes);
+    }
+
+    /// A frame on which nothing that orders the stack changed (only a node's
+    /// transform, its global transform or its size) leaves the stack as it
+    /// is; a changed `ZIndex` orders it again.
+    #[test]
+    fn a_frame_without_stack_inputs_skips_the_stack() {
+        let mut world = World::default();
+        world.init_resource::<UiStack>();
+        let a = world.spawn(node_without_zindex("a")).id();
+        let b = world.spawn(node_without_zindex("b")).id();
+        let root = world
+            .spawn(node_without_zindex("root"))
+            .add_children(&[a, b])
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(ui_stack_system);
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<UiStack>().uinodes, vec![root, a, b]);
+
+        // A sentinel order: any run would put it back.
+        world.resource_mut::<UiStack>().uinodes.reverse();
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<UiStack>().uinodes,
+            vec![b, a, root],
+            "clean frame"
+        );
+
+        world.get_mut::<UiTransform>(a).unwrap().translation = Val2::px(5., 0.);
+        *world.get_mut::<UiGlobalTransform>(a).unwrap() = UiGlobalTransform::from_xy(5., 0.);
+        world.get_mut::<ComputedNode>(a).unwrap().size = Vec2::splat(3.);
+        world.get_mut::<Node>(a).unwrap().width = Val::Px(3.);
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<UiStack>().uinodes,
+            vec![b, a, root],
+            "moved and resized"
+        );
+
+        world.entity_mut(b).insert(ZIndex(-1));
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<UiStack>().uinodes, vec![root, b, a]);
     }
 }
