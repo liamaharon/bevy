@@ -176,6 +176,7 @@ impl Plugin for ViewPlugin {
             .add_plugins((
                 ExtractComponentPlugin::<Msaa>::default(),
                 ExtractComponentPlugin::<OcclusionCulling>::default(),
+                ExtractComponentPlugin::<DirectOutput>::default(),
                 RenderVisibilityRangePlugin,
             ));
 
@@ -792,6 +793,25 @@ pub struct ViewTarget {
     out_texture: Option<OutputColorAttachment>,
 }
 
+/// Renders a camera straight into its target image, rather than into an
+/// intermediate main texture that the upscaling pass then copies to the image:
+/// one full-screen pass less a frame. It applies only where the copy would
+/// change nothing: the image's own whole-texture view, size and format, usages
+/// covering [`CameraMainTextureUsages`], no MSAA, a main clear colour, no
+/// viewport, linear compositing, and output written without blending.
+/// Otherwise the copy runs. A post-process write can also leave the copy
+/// running. Only add it to a camera that is alone in drawing to its image, and
+/// whose passes sample neither their main texture nor the image.
+///
+/// A window target qualifies too, while its output is the swapchain image
+/// itself (a screenshot swaps in a texture of its own, and the copy runs).
+/// The camera keeps its [`CameraMainTextureUsages`] for the copy it falls back
+/// to; the swapchain image needs only to be a render attachment. A frame's
+/// passes go in one submission, which already waits on the swapchain image for
+/// the copy, so drawing into it earlier adds no wait.
+#[derive(Component, ExtractComponent, Clone, Copy, Default, Debug)]
+pub struct DirectOutput;
+
 /// Contains [`OutputColorAttachment`] used for each target present on any view in the current
 /// frame, after being prepared by [`prepare_view_attachments`]. Users that want to override
 /// the default output color attachment for a specific target can do so by adding a
@@ -1403,14 +1423,18 @@ pub fn prepare_view_targets(
         &CameraMainTextureUsages,
         &Msaa,
         Option<&ResolvedCompositingSpace>,
+        Has<DirectOutput>,
     )>,
     view_target_attachments: Res<ViewTargetAttachments>,
+    images: Res<RenderAssets<GpuImage>>,
+    windows: Query<(MainEntity, &ExtractedWindow)>,
     mut main_texture_atomics: Local<HashMap<MainTextureKey, Weak<AtomicUsize>>>,
 ) {
     main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
 
     let mut textures = <HashMap<_, _>>::default();
-    for (entity, camera, view, texture_usage, msaa, resolved_space) in cameras.iter() {
+    for (entity, camera, view, texture_usage, msaa, resolved_space, direct_output) in cameras.iter()
+    {
         let Some(target_size) = camera.physical_target_size else {
             // If we don't have a target size, we can't create the main texture and have to bail
             commands.entity(entity).try_remove::<ViewTarget>();
@@ -1511,8 +1535,70 @@ pub fn prepare_view_targets(
             (a, b, sampled, main_texture)
         });
 
+        // Straight into the target image (see `DirectOutput`): the main
+        // texture is the image itself, so the upscaling pass has nothing to copy
+        // (it skips). Only where that copy would have changed nothing.
+        let copy_changes_nothing =
+            |texture: &wgpu::Texture, usage: TextureUsages, out: &OutputColorAttachment| {
+                texture.width() == target_size.x
+                    && texture.height() == target_size.y
+                    && texture.usage().contains(usage)
+                    && out.view_format == main_texture_format
+                    && msaa.samples() == 1
+                    && converted_clear_color.is_some()
+                    && camera.viewport.is_none()
+                    && matches!(
+                        camera.output_mode,
+                        bevy_camera::CameraOutputMode::Write {
+                            blend_state: None,
+                            ..
+                        }
+                    )
+                    && matches!(resolved_space, None | Some(CompositingSpace::Linear))
+            };
+        let direct = match (&camera.target, out_attachment) {
+            (Some(NormalizedRenderTarget::Image(image)), Some(out)) if direct_output => images
+                .get(&image.handle)
+                .filter(|gpu| {
+                    gpu.texture_view.id() == out.view.id()
+                        && gpu.texture_view_descriptor.is_none()
+                        && copy_changes_nothing(&gpu.texture, texture_usage.0, out)
+                })
+                .map(|gpu| CachedTexture {
+                    texture: gpu.texture.clone(),
+                    default_view: out.view.clone(),
+                }),
+            (Some(NormalizedRenderTarget::Window(window)), Some(out)) if direct_output => windows
+                .iter()
+                .find(|(entity, _)| *entity == window.entity())
+                .and_then(|(_, window)| {
+                    window
+                        .swap_chain_texture
+                        .as_ref()
+                        .zip(window.swap_chain_texture_view.as_ref())
+                })
+                .filter(|(surface, view)| {
+                    view.id() == out.view.id()
+                        && copy_changes_nothing(
+                            &surface.texture,
+                            TextureUsages::RENDER_ATTACHMENT,
+                            out,
+                        )
+                })
+                .map(|(surface, _)| {
+                    // No copy writes the output now, and the window presents
+                    // only an output something wrote: the camera's passes do.
+                    out.mark_written();
+                    CachedTexture {
+                        texture: surface.texture.clone().into(),
+                        default_view: out.view.clone(),
+                    }
+                }),
+            _ => None,
+        };
+        let a = direct.unwrap_or_else(|| a.clone());
         let main_textures = MainTargetTextures {
-            a: ColorAttachment::new(a.clone(), sampled.clone(), None, converted_clear_color),
+            a: ColorAttachment::new(a, sampled.clone(), None, converted_clear_color),
             b: ColorAttachment::new(b.clone(), sampled.clone(), None, converted_clear_color),
             main_texture: main_texture.clone(),
         };

@@ -45,6 +45,14 @@ pub fn upscaling(
 
     // texture to be upscaled to the output texture
     let main_texture_view = target.main_texture_view();
+    // A camera drawing straight into its target (`DirectOutput`) has nothing to
+    // copy.
+    if target
+        .out_texture()
+        .is_some_and(|out| out.id() == main_texture_view.id())
+    {
+        return;
+    }
 
     let bind_group = match &mut cache.cached {
         Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,
