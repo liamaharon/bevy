@@ -564,7 +564,7 @@ struct DenseIndex(NonMaxU32);
 
 impl DenseIndex {
     /// # Panics
-    /// Panics if `index` does not fit in 32 bits.
+    /// Panics if `index` is `u32::MAX` or more.
     #[inline]
     fn new(index: usize) -> Self {
         Self(u32::try_from(index).ok().and_then(NonMaxU32::new).unwrap())
