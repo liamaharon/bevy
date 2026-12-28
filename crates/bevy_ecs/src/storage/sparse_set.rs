@@ -8,7 +8,7 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 use bevy_ptr::{OwningPtr, Ptr};
 use core::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic::Location};
-use nonmax::{NonMaxU32, NonMaxUsize};
+use nonmax::NonMaxU32;
 
 /// A map from `I` to `V` implemented as a `Vec<Option<V>>`.
 ///
@@ -512,7 +512,7 @@ pub struct SparseSet<I, V: 'static> {
     indices: Vec<I>,
 
     /// The mapping from keys to dense indexes.
-    sparse: SparseArray<I, NonMaxUsize>,
+    sparse: SparseArray<I, DenseIndex>,
 }
 
 /// A map from `I` to `V` that combines dense and sparse storage.
@@ -550,7 +550,30 @@ pub(crate) struct ImmutableSparseSet<I, V: 'static> {
     indices: Box<[I]>,
 
     /// The mapping from keys to dense indexes.
-    sparse: ImmutableSparseArray<I, NonMaxUsize>,
+    sparse: ImmutableSparseArray<I, DenseIndex>,
+}
+
+/// Where a value sits in the dense arrays of a [`SparseSet`] or an
+/// [`ImmutableSparseSet`].
+///
+/// 32 bits, because the sparse arrays hold one for every key up to the highest
+/// one used. Every table and archetype has such an array, with a slot for each
+/// [`ComponentId`] in the world.
+#[derive(Debug, Clone, Copy)]
+struct DenseIndex(NonMaxU32);
+
+impl DenseIndex {
+    /// # Panics
+    /// Panics if `index` does not fit in 32 bits.
+    #[inline]
+    fn new(index: usize) -> Self {
+        Self(u32::try_from(index).ok().and_then(NonMaxU32::new).unwrap())
+    }
+
+    #[inline]
+    fn get(self) -> usize {
+        self.0.get() as usize
+    }
 }
 
 macro_rules! impl_sparse_set {
@@ -672,7 +695,7 @@ impl<I: SparseSetIndex, V> SparseSet<I, V> {
             }
         } else {
             self.sparse
-                .insert(index.clone(), NonMaxUsize::new(self.dense.len()).unwrap());
+                .insert(index.clone(), DenseIndex::new(self.dense.len()));
             self.indices.push(index);
             self.dense.push(value);
         }
@@ -692,7 +715,7 @@ impl<I: SparseSetIndex, V> SparseSet<I, V> {
             let value = func();
             let dense_index = self.dense.len();
             self.sparse
-                .insert(index.clone(), NonMaxUsize::new(dense_index).unwrap());
+                .insert(index.clone(), DenseIndex::new(dense_index));
             self.indices.push(index);
             self.dense.push(value);
             // SAFETY: dense index was just populated above
