@@ -20,12 +20,13 @@ use crate::{
     renderer::{RenderDevice, RenderQueue},
 };
 
-/// The most objects one general slab holds. A full slab makes the allocator
-/// start another, as running out of space does.
+/// The most records one general slab keeps: one for each object in it and one
+/// for each gap between them. A slab that runs out makes the allocator start
+/// another, as running out of space does.
 ///
-/// [`Allocator`] writes a 32-byte record for each possible allocation as soon
-/// as it is created. Its default of 128 Ki costs 4 MiB of memory for every
-/// slab, more than most slabs' own buffer; this costs 512 KiB.
+/// [`Allocator`] writes a 32-byte record for each possible one as soon as it is
+/// created. Its default of 128 Ki costs 4 MiB of memory for every slab, more
+/// than most slabs' own buffer; this costs 512 KiB.
 const MAX_ALLOCATIONS_PER_SLAB: u32 = 16 * 1024;
 
 /// A general-purpose allocator that manages a set of GPU buffer slabs.
