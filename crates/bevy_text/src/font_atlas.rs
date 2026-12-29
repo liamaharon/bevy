@@ -53,10 +53,13 @@ impl FontAtlas {
         size: UVec2,
         font_smoothing: FontSmoothing,
     ) -> FontAtlas {
-        let mut image = Image::new_fill(
+        // Not `Image::new_fill`: it writes the whole sheet, a megabyte or more, a
+        // byte at a time, which drops frames on a low-end phone whenever text
+        // first shows at a few new sizes. The allocator hands out zeroed memory.
+        let mut image = Image::new(
             size.to_extents(),
             TextureDimension::D2,
-            &[0, 0, 0, 0],
+            vec![0; size.element_product() as usize * 4],
             TextureFormat::Rgba8UnormSrgb,
             // Need to keep this image CPU persistent in order to add additional glyphs later on
             RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
